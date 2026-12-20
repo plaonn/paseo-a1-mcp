@@ -1,6 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { readFileSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -284,17 +285,17 @@ export function gateway(auth, dispatch) {
   });
 }
 
-const read = (f) => readFileSync(f, 'utf8').trim();
-const tls = () => ({
-  key: read('local.key'),
-  cert: read('local.crt'),
-  ca: read('peer.crt'),
+const read = (f, baseDir) => readFileSync(baseDir ? join(baseDir, f) : f, 'utf8').trim();
+const tls = (baseDir) => ({
+  key: read('local.key', baseDir),
+  cert: read('local.crt', baseDir),
+  ca: read('peer.crt', baseDir),
   minVersion: 'TLSv1.3',
   rejectUnauthorized: true,
 });
-function workerForward({ host, port, servername, target }) {
+function workerForward({ host, port, servername, target }, baseDir) {
   const opts = {
-    ...tls(),
+    ...tls(baseDir),
     host,
     port,
     servername,
@@ -319,12 +320,12 @@ function workerForward({ host, port, servername, target }) {
       request.end(JSON.stringify(msg));
     });
 }
-export function localTargets(config) {
+export function localTargets(config, { stateDir = 'state' } = {}) {
   const routes = new Map();
   for (const [name, opts] of Object.entries(config)) {
     const daemon = daemonFor(name, opts.password);
     for (const actor of actors) {
-      const service = targetService({ ...opts, name, actor, dir: 'state' }, daemon);
+      const service = targetService({ ...opts, name, actor, dir: stateDir }, daemon);
       routes.set(actor + '/' + name, service);
       const loop = async () => {
         try {
@@ -344,22 +345,46 @@ export function localTargets(config) {
     return service.run(method, args);
   };
 }
-// Resolve symlinks (macOS /tmp, linked release directories) so a linked install still starts.
-if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
-  process.umask(0o077);
-  const role = process.argv[2];
+
+function resolveTargetPaths(rawTargets, baseDir) {
+  if (!rawTargets || typeof rawTargets !== 'object' || Array.isArray(rawTargets)) {
+    throw Error('Invalid targets.json');
+  }
+  return Object.fromEntries(
+    Object.entries(rawTargets).map(([name, t]) => {
+      if (!t || typeof t !== 'object' || Array.isArray(t)) throw Error(`Invalid targets.json entry: ${name}`);
+      return [
+        name,
+        {
+          ...t,
+          ...(typeof t.password === 'string' && t.password.length > 0
+            ? { password: resolve(baseDir, t.password) }
+            : {}),
+          ...(typeof t.hostCacheBinary === 'string' && /[/\\]/.test(t.hostCacheBinary)
+            ? { hostCacheBinary: resolve(baseDir, t.hostCacheBinary) }
+            : {}),
+        },
+      ];
+    })
+  );
+}
+
+export function startServer(role, { configDir = process.cwd(), onListening } = {}) {
+  if (process.platform !== 'win32') process.umask(0o077);
   if (role !== 'gateway' && role !== 'worker') throw Error('Expected gateway or worker');
-  const settings = loadSettings(JSON.parse(read('gateway.json')), role);
-  const targets = JSON.parse(read('targets.json'));
+  const baseDir = resolve(configDir);
+  const settings = loadSettings(JSON.parse(read('gateway.json', baseDir)), role);
+  const targets = resolveTargetPaths(JSON.parse(read('targets.json', baseDir)), baseDir);
   configureTargets(
     Object.fromEntries(Object.entries(targets).map(([name, t]) => [name, t.port])),
     role === 'gateway' && settings.worker ? [settings.worker.target] : []
   );
-  const local = localTargets(targets);
+  const local = localTargets(targets, { stateDir: join(baseDir, 'state') });
+  let server;
   if (role === 'worker') {
     const { target, host, port } = settings.worker;
-    https
-      .createServer({ ...tls(), requestCert: true }, async (req, res) => {
+    server = https
+      .createServer({ ...tls(baseDir), requestCert: true }, async (req, res) => {
         try {
           if (req.url !== '/call' || req.method !== 'POST' || !req.socket.authorized)
             return res.writeHead(403).end();
@@ -384,12 +409,42 @@ if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === imp
           res.writeHead(400).end();
         }
       })
-      .listen(port, host);
+      .listen(port, host, () => onListening?.({ role, settings, targets: targetNames(), configDir: baseDir, server }));
   } else {
-    const worker = settings.worker ? workerForward(settings.worker) : null;
-    gateway(
-      oauth(settings.issuer, read('owner.hash'), 'tokens.json', { targets: targetNames }),
+    const worker = settings.worker ? workerForward(settings.worker, baseDir) : null;
+    server = gateway(
+      oauth(settings.issuer, read('owner.hash', baseDir), join(baseDir, 'tokens.json'), { targets: targetNames }),
       (msg) => (worker && msg.target === settings.worker.target ? worker(msg) : local(msg))
-    ).listen(settings.listen.port, settings.listen.host);
+    ).listen(settings.listen.port, settings.listen.host, () =>
+      onListening?.({ role, settings, targets: targetNames(), configDir: baseDir, server })
+    );
   }
+  return { server, settings, configDir: baseDir };
+}
+
+function parseDirectArgs(argv) {
+  const role = argv[0];
+  if (role !== 'gateway' && role !== 'worker') throw Error('Expected gateway or worker');
+  let configDir = process.cwd();
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--config-dir' || arg === '-c') {
+      const value = argv[++i];
+      if (!value) throw Error('Expected directory path after --config-dir');
+      configDir = value;
+    } else if (arg.startsWith('--config-dir=')) {
+      const value = arg.slice('--config-dir='.length);
+      if (!value) throw Error('Expected directory path after --config-dir=');
+      configDir = value;
+    } else {
+      throw Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return { role, configDir };
+}
+
+// Resolve symlinks (macOS /tmp, linked release directories) so a linked install still starts.
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
+  const { role, configDir } = parseDirectArgs(process.argv.slice(2));
+  startServer(role, { configDir });
 }

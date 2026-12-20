@@ -23,7 +23,10 @@ import {
 export const ports = {};
 const remotes = new Set();
 export const TARGET_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-export function configureTargets(local, remote = []) {
+export function validateTargets(local, remote = []) {
+  if (!local || typeof local !== 'object' || Array.isArray(local)) {
+    throw Error('Invalid target configuration');
+  }
   const names = [...Object.keys(local), ...remote];
   if (
     !names.length ||
@@ -32,6 +35,10 @@ export function configureTargets(local, remote = []) {
     !Object.values(local).every((p) => Number.isInteger(p) && p > 0 && p < 65536)
   )
     throw Error('Invalid target configuration');
+  return names;
+}
+export function configureTargets(local, remote = []) {
+  validateTargets(local, remote);
   for (const k of Object.keys(ports)) delete ports[k];
   Object.assign(ports, local);
   remotes.clear();

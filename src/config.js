@@ -40,7 +40,7 @@ function daemonUrl(v) {
 }
 
 // Keep secrets off URLs, argv and JSON diagnostics. Fail closed on malformed files.
-function daemonPassword(file) {
+export function readPrivatePasswordFile(file, label = 'Paseo password file') {
   if (!file) return undefined;
   let fd;
   try {
@@ -55,10 +55,14 @@ function daemonPassword(file) {
     if (!value || /[\u0000-\u001f\u007f]/.test(value) || !value.trim()) throw Error();
     return value;
   } catch {
-    throw new Error('Paseo password file must be a private, owner-only UTF-8 file with one nonempty line');
+    throw new Error(`${label} must be a private, owner-only UTF-8 file with one nonempty line`);
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+function daemonPassword(file) {
+  return readPrivatePasswordFile(file, 'Paseo password file');
 }
 
 /**

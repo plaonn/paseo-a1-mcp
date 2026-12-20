@@ -9,6 +9,9 @@
   },
   "type": "module",
   "main": "src/gateway/server.js",
+  "bin": {
+    "a1": "./bin/a1.js"
+  },
   "engines": {
     "node": ">=22"
   },

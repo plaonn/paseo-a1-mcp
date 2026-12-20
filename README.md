@@ -4,23 +4,25 @@ English | [한국어](README.ko.md)
 
 Paseo A1 MCP is an **unofficial, agent-first MCP gateway for Paseo**. It is not affiliated with or endorsed by the Paseo project, and it is separate from the MCP server built into Paseo.
 
-**Agent first** means the primary user is an AI assistant (an OAuth-connected connector such as Claude or ChatGPT), not a person at a terminal. One connector reaches several Paseo hosts, and the tools are shaped for an assistant that hands off work and has to find out reliably what happened:
+**Agent first** means the primary user is an AI assistant (an OAuth-connected connector such as Claude or ChatGPT), not a person at a terminal. One connector reaches one or more Paseo hosts, and the tools are shaped for an assistant that hands off work and has to find out reliably what happened:
 
-- One HTTPS endpoint, one owner-approved OAuth 2.1 connection (dynamic client registration, PKCE S256) for all your Paseo daemons. Each tool takes a `target` naming the host.
+- One HTTPS endpoint, one owner-approved OAuth 2.1 connection (dynamic client registration, PKCE S256) for your Paseo daemon(s). Each tool takes a `target` naming the host.
 - Hand off work with `create_task` and `send_followup`. Retries are idempotent by `request_id`, and delivery is reported separately from task success.
 - Exact-turn tracking: `watch_turn`, `get_watch`, `get_turn` and, for the ChatGPT/OpenAI actor, webhook events (`paseo.turn_finished.<target>`, `paseo.attention_required.<target>`, `paseo.thread_event.<target>`). An outcome is `completed` only when the exact turn's live completion was observed; otherwise it is reported as `unknown`. See [turn result recovery limits](docs/turn-receipt.md).
 - Read-only discovery of projects, workspaces, threads, models, agent profiles and usage, plus terminal and workspace-script control and permission responses.
-- Optional second machine: a worker process on another host is reached over mutual TLS, so one gateway can front daemons that are not on the gateway machine.
+- Optional second machine: a worker process on another host can be connected over mutual TLS ([setup guide](docs/install.md#optional-worker-on-a-second-machine)).
 
 > **Security note.** The tools can start agents, run terminals and scripts, answer permission prompts and kill agents on every configured daemon. Anyone who can approve the OAuth consent page can use them. There is no per-project allow-list. Expose the gateway only behind TLS, keep the owner password secret, and read [Gateway reference](docs/gateway.md) before deploying.
 
 ## Requirements
 
 - Node.js 22 or newer.
-- At least one Paseo daemon compatible with the pinned `@getpaseo/client` 0.21.6, reachable on loopback from the machine that runs the process.
-- For the connector: a public HTTPS hostname that proxies to the gateway (a reverse proxy example is included).
+- A local Paseo daemon compatible with the pinned `@getpaseo/client` 0.21.6, reachable on loopback (`127.0.0.1`).
+- **For remote OAuth connectors (Claude, ChatGPT/OpenAI): a public HTTPS origin** (e.g. `https://a1.example.com`) that terminates TLS and proxies to the gateway's loopback address (`127.0.0.1:9477`). The gateway itself listens on loopback HTTP only; remote OAuth requires HTTPS.
 
-## Install
+## Single-host quickstart
+
+This package is not published to the public npm registry. Clone the repository and install dependencies locally:
 
 ```sh
 git clone https://github.com/plaonn/paseo-a1-mcp.git
@@ -29,16 +31,43 @@ npm ci --ignore-scripts
 npm run verify   # runs against a fake daemon; no real Paseo daemon or service is touched
 ```
 
-Then follow [Install and configure](docs/install.md). In short, create a private runtime directory containing `gateway.json`, `targets.json` and `owner.hash` (templates are in [`examples/`](examples)), and run:
+### 1. Run `a1` locally (or install the `a1` bin safely)
+
+`package.json` exposes the `a1` CLI via `"bin": { "a1": "./bin/a1.js" }`.
+
+- **Safest local run (no global install, never touches your `PATH`):**
+  - From inside the checkout: `npx --no-install a1 …` (or `npm exec --no -- a1 …`), or
+  - From any directory: `/path/to/paseo-a1-mcp/bin/a1.js …`
+- **Optional `a1` command on `PATH` (check for name collisions first):**
+  ```sh
+  command -v a1   # macOS/Linux (Windows PowerShell: Get-Command a1)
+  ```
+  - If `a1` is not already taken, install from this local checkout without scripts or `--force`:
+    ```sh
+    npm install -g --ignore-scripts .
+    ```
+  - If another `a1` program already exists, **do not pass `--force`** (never overwrite an existing command). Run `/path/to/paseo-a1-mcp/bin/a1.js`, install into a separate prefix (`npm install -g --ignore-scripts --prefix "$HOME/.local/share/paseo-a1" .`), or define a differently named shell alias.
+
+### 2. Initialize one host and start the gateway
+
+With your local Paseo daemon running on `127.0.0.1:6767`:
 
 ```sh
-node src/gateway/server.js gateway   # OAuth gateway: reaches local daemons, optionally a worker
-node src/gateway/server.js worker    # optional: serves one daemon to the gateway over mTLS
+a1 init
+a1 gateway
 ```
+
+(`npx --no-install a1 init` and `npx --no-install a1 gateway` work identically from inside the checkout.)
+
+- `a1 init` auto-detects the local daemon's `serverId`, asks for your public HTTPS `issuer` and owner password (hidden prompt; never printed or written in plaintext), and writes `gateway.json`, `targets.json`, and `owner.hash` (`0600`) to a private OS config directory (`0700`) outside Git—never into the current working directory and never overwriting existing files.
+- `a1 gateway` runs from **any working directory** using that default config directory, or pass `--config-dir <dir>` (or `PASEO_A1_CONFIG_DIR`) to pick an explicit directory.
+- **Next step for remote assistants:** put a TLS reverse proxy in front of `http://127.0.0.1:9477` for your HTTPS `issuer`, then add `<issuer>/mcp` as a custom connector and approve with your owner password.
+
+For TLS reverse proxy setup, daemon services (`systemd` / `LaunchAgent`), manual `node src/gateway/server.js gateway|worker` usage, and adding a second machine over mTLS (`a1 worker`), see [Install and configure](docs/install.md).
 
 ## Documentation
 
-- [Install and configure](docs/install.md): runtime files, owner password, reverse proxy, optional worker with mTLS, verification.
+- [Install and configure](docs/install.md): CLI options, safe local install and collision handling, TLS reverse proxy, daemon services, manual config files, optional worker on a second machine, verification.
 - [Gateway reference](docs/gateway.md): authentication, tools, thread watching, stopping the service.
 - [Turn result recovery limits](docs/turn-receipt.md): what turn monitoring and delivery receipts can and cannot confirm.
 - Deployment examples live in [`deploy/`](deploy) and [`examples/`](examples). They use placeholder names and documentation-reserved addresses only.
