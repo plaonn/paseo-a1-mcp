@@ -1,0 +1,21 @@
+node_modules/
+state/
+*.log
+.env
+.env.*
+*.key
+*.password
+*.local.json
+config.json
+tunnel.json
+releases/
+
+# Runtime files live in the operator's runtime directory, never in the repository.
+/gateway.json
+/targets.json
+/owner.*
+/tokens.json
+/local.crt
+/peer.crt
+/service.log
+.DS_Store

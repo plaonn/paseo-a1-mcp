@@ -1,0 +1,11 @@
+{
+  "server-a": {
+    "port": 6767,
+    "server": "<serverId reported by this daemon>"
+  },
+  "server-b": {
+    "port": 6768,
+    "server": "<serverId reported by this daemon>",
+    "password": "/path/to/daemon-password-file"
+  }
+}

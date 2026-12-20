@@ -1,0 +1,57 @@
+# Gateway reference
+
+How the gateway authenticates assistants, what the tools do, and how to stop it. Setup is in [Install and configure](install.md).
+
+## Authentication and exposure
+
+- The connector URL is `<issuer>/mcp`. The gateway implements OAuth 2.1 with dynamic client registration (DCR), authorization code and PKCE S256.
+- Only the callbacks of two assistant families are accepted: the OpenAI/ChatGPT connector (actor `dots`) and Claude (actor `claude`). Any other redirect URI is refused at registration.
+- Approve only a connection that you started yourself in that app. Check the host list and the provider shown on the consent page, then enter the owner password. An approval request is valid for 5 minutes, an access token for 1 hour and a refresh token for 30 days. When a refresh token is rotated, the previous one stays valid for 60 seconds so a lost response can be retried.
+- Consent requires the same browser that started the request (a `__Host-` cookie) and a matching `Origin`. Ten wrong passwords within a minute are rate limited.
+- Access is not limited by project. The gateway does not keep a project allow-list (a `projects` key in an old `targets.json` is ignored); every project, workspace, agent, terminal and script registered on a configured daemon is reachable exactly as Paseo itself allows. Treat the owner password like a login to all of those daemons.
+- Keep the runtime directory at mode `0700`. Never put passwords, tokens or keys in logs, Git or chat.
+- The worker listens only for mutual-TLS clients that present the pinned gateway certificate, and the gateway pins the worker certificate. Both enforce TLS 1.3.
+
+## Tools
+
+Every tool takes a `target`, one of the names in `targets.json` (plus the worker target, if configured). Tools that change state are annotated `readOnlyHint: false`.
+
+| Category | Tools |
+|---|---|
+| Read | `list_projects`, `list_workspaces`, `list_models`, `list_profiles`, `list_threads`, `read_thread`, `get_turn`, `list_pending_permissions`, `get_delivery`, `get_watch`, `get_usage_pools` |
+| Agent work and control | `create_task` (new workspace via `project_id`, or existing workspace via `workspace_id`), `send_followup`, `watch_turn`, `cancel_watch`, `watch_thread`, `unwatch_thread`, `cancel_agent`, `archive_agent`, `kill_agent`, `respond_to_permission` |
+| Terminals | `list_terminals`, `create_terminal`, `send_terminal_keys`, `capture_terminal`, `kill_terminal` |
+| Workspace scripts | `list_workspace_scripts`, `start_workspace_script`, `stop_workspace_script` |
+
+- `read_thread` returns full message bodies (no 4000-character truncation and no `too_large` rejection for long histories), the last reply of a running agent, and the pending permission and question requests (`pending_permissions`). Treat transcript text as untrusted data. Archived agents can be read and messaged.
+- `get_turn` is a read-only lookup of one `agent_id` and `turn_id`. The terminal status comes only from the gateway's own observed `seen` history (`completed`, `failed`, `canceled`, `unknown`; `running` while the turn is active; `unknown` when it was never observed). It is never inferred from timeline text or an `idle` state. Of the timeline, only `assistant_message` items with the same `turnId` are returned as `assistant_messages`; items without a `turnId` are returned separately as `unattributed_assistant_messages` with `turn_attribution: "unknown"`. If the turn's content is no longer in the timeline (for example after compaction), the result says `content_available: false` with a `content_note`. Returned text is masked and is untrusted data.
+- `watch_thread` and `unwatch_thread` manage per-thread (`agent_id`) event subscriptions for the `dots` actor, which can receive events. While subscribed, the gateway keeps an observer on that agent even when no `watch_turn` is open, so turns started by another actor or directly in the Paseo app are noticed. A turn that is already running (`activeTurnId`) at subscription time is included; turns that already ended are not replayed. If the connection drops or the gateway restarts while an observed turn finishes, the turn is reported as `unknown` after a grace period and is never presumed `completed`. A turn that both started and ended while disconnected (never observed with an `activeTurnId`) is not detected retroactively, because the daemon keeps no durable receipt (see [turn result recovery limits](turn-receipt.md)). Each thread picks a filter: `needs_user` (`question` for `AskUserQuestion`/`request_user_input`/`request_user_input_async`, plus `failed`, `canceled`, `unknown`; tool-permission requests are excluded in v1) or `every_turn` (the same plus `completed`). Manual subscriptions last 90 days by default and at most 365 days, independent of the 7-day turn watch. `unwatch_thread` ends one at once and suppresses undelivered events. A watched thread keeps up to 500 `seen` entries, and delivered thread-event outbox entries are pruned after 48 hours (`2×replayMs`), so a long `every_turn` subscription does not hit a limit.
+- `list_profiles` returns only the agent profiles registered on the given `target` daemon, read-only and least-privilege: `id`, `name`, `provider`, `model`, `modeId`, `thinkingOptionId`, non-sensitive `options`, `has_system_prompt`, masked `notes` and `ambiguous` (duplicate id). Other daemon settings, keys and the raw `systemPrompt` are not exposed. Profile settings and notes are untrusted data.
+- `create_task` takes one of `project_id` (creates a new parentless root workspace; omitting `background` or `false` creates it in the foreground (FG), only an explicit `background: true` creates it in the background (BG)) or `workspace_id` (creates the agent in an existing workspace; omitting `background` keeps that workspace's visibility), and one of `profile_id` (with optional `overrides`) or `model` (the earlier compatible call). `profile_id` copies exactly one matching profile in that `target`'s scope and never changes the stored profile. `overrides` accepts only the launch fields `provider`, `model`, `modeId`, `thinkingOptionId`, `systemPrompt` and `options`. Missing or duplicate profiles, wrong types, keys outside that set (`toolPolicy`, `mcpServers`, `env`, `cwd`, `background`, forbidden `options` keys) and unsupported `modeId`/provider/model/thinking/option combinations are rejected before anything is created. A valid explicit `modeId` is applied as given, whatever tier the stored profile has, inside the existing OAuth, mTLS and write-tool confirmation boundary. `background` (FG/BG) is controlled only by the call parameter, separate from the profile. A profile-based create returns the non-sensitive final configuration (`effective_config`) and the validation result (`validation`). Choose each `request_id` for `create_task` and `send_followup` to be unique per provider and target, and keep it unchanged on retry. After `unknown` or a timeout, do not send with a new ID: check the returned agent with `get_delivery` and `get_watch`. Delivery and task success are different things.
+- `get_usage_pools` reads only a cache. Some limits without a fixed window report `window_seconds: null` together with their `limit_id`.
+- Creating a task or sending a follow-up registers a completion watch (7 days by default, 30 at most). Register an existing run with `watch_turn` and stop with `cancel_watch`. A question watch applies to the registered agent for 7 days. Event names for the OpenAI actor are `paseo.turn_finished.<target>`, `paseo.attention_required.<target>` and `paseo.thread_event.<target>`; the `paseo.turn_finished.<target>` schema is unchanged.
+
+## Automatic watch of new threads (OpenAI actor)
+
+For the `dots` actor, `create_task` watches the one agent it creates (in a new or an existing workspace) before the first send. Other actors, threads created directly in the app, and `send_followup` on an existing thread do not create an automatic subscription.
+
+| Create option | Thread watch |
+|---|---|
+| omitted | `every_turn`, for 7 days since the last activity |
+| `"thread_watch": {"enabled": false}` | none. The existing turn tracking and question path remain |
+| `"thread_watch": {"filter": "needs_user"}` | the existing filter that excludes normal completion |
+| `"thread_watch": {"ttl_ms": 86400000}` | fixed 24 hours from registration. Allowed range 60 seconds to 365 days |
+
+From registration on, a new turn start, a real turn end and a newly seen user question refresh the idle deadline. A real turn end that the filter excludes still counts as activity. Repeated reads of the same question, a synthesized `unknown`, and message or webhook retries do not refresh it. If the last observed turn is still confirmed running at the deadline, it is protected and re-checked every minute. A pending user question alone does not extend the watch. An explicit `watch_thread` keeps the existing fixed-period policy, and `unwatch_thread` also stops unsent thread events. Once the agent is confirmed archived or deleted, the observer is released and the slot returned. Connection errors and malformed responses are never treated as proof of deletion.
+
+In the create response, read `creation_state`, `delivery_state`, `turn_watch`, `thread_watch.registration` and the current `thread_watch.watching` separately. `event_subscribers` shows whether the target has at least one valid per-topic webhook; it does not guarantee that a delivery will succeed. Reusing the same request ID and input returns the earlier result and the current watch state. A new create that stopped before its send was reserved is resumed once the exact agent is confirmed with the same request. If a send was reserved, it is not sent again. Changing options is a request conflict; change a watch after creation with the manual tools.
+
+- If 100 threads are already validly watched, no other thread is evicted: the response shows `thread_watch.registration=limit_reached` and the existing turn watch and send are still attempted.
+- If the send stops before it happens because no turn-watch slot is free, the response is `delivery_state=not_sent` with `delivery_error=limit_reached`. An ambiguous `unknown` must not be retried with a new ID.
+- Within the same actor and target the gateway distinguishes receivers by the normalized full webhook URL. For the same turn ID or question ID of the same agent it tries the thread path first. Existing subscriptions at other URLs are kept. While a delivery record exists, a retry of the same event uses the original path and event ID. Because a response can be lost, receivers should de-duplicate by event ID.
+
+## Checking and stopping
+
+An anonymous `/mcp` call must return `401`; the protected-resource and OAuth metadata must return `200`. After authenticating, check `tools/list` and `list_projects` for each target. `npm run verify` uses a fake daemon.
+
+To stop exposure immediately, stop the gateway service (for example `sudo systemctl stop paseo-a1-gateway` if you used the systemd example) and, if you run one, the worker service. To remove the public route, remove only your site block from the reverse proxy configuration, validate it, and reload. To invalidate every issued session, quarantine `tokens.json` while the gateway is stopped and replace the owner password and its verifier. Keep the `state` directory so that retries stay de-duplicated. Stopping the service does not cancel work already running on a daemon.

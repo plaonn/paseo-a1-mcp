@@ -1,0 +1,12 @@
+# Example only. Replace the hostname with the one in gateway.json "issuer".
+# Caddy terminates TLS; the gateway listens on loopback only.
+a1.example.com {
+	log {
+		output discard
+	}
+	header Strict-Transport-Security "max-age=86400"
+	request_body {
+		max_size 4MB
+	}
+	reverse_proxy 127.0.0.1:9477
+}

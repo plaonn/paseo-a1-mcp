@@ -1,0 +1,10 @@
+{
+  "issuer": "https://a1.example.com",
+  "listen": { "host": "127.0.0.1", "port": 9477 },
+  "worker": {
+    "target": "workstation",
+    "host": "192.0.2.10",
+    "port": 9478,
+    "servername": "worker.a1.internal"
+  }
+}

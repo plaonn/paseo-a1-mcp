@@ -1,0 +1,6 @@
+{
+  "workstation": {
+    "port": 6767,
+    "server": "<serverId reported by the worker's daemon>"
+  }
+}

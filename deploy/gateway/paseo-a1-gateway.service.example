@@ -1,0 +1,26 @@
+# Example only. Adjust User and the install directory (placeholders below).
+# The directory must contain src/, node_modules/, package.json and the
+# runtime files described in docs/install.md (gateway.json, targets.json,
+# owner.hash, ...), mode 0700.
+[Unit]
+Description=Paseo A1 MCP gateway
+After=network-online.target
+
+[Service]
+User=paseo-a1
+WorkingDirectory=/opt/paseo-a1
+ExecStart=/usr/bin/node src/gateway/server.js gateway
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/paseo-a1
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
