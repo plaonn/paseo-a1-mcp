@@ -1,7 +1,8 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { startServer } from '../gateway/server.js';
+import { startIssuer } from '../issuer/server.js';
 import { version } from '../version.js';
 import { initHelpText, runInit } from './init.js';
 import { defaultConfigDir, quoteArg, resolveConfigDir } from './paths.js';
@@ -16,6 +17,7 @@ Commands:
   init      Initialize a private config directory for a single Paseo host
   gateway   Run the OAuth MCP gateway
   worker    Run the optional mTLS worker for a second machine
+  issuer    Run the separate OAuth issuer (split deployment: the gateway only verifies its tokens)
   help      Show help
 
 Global options:
@@ -35,6 +37,8 @@ function roleHelpText(role, { platform = process.platform, env = process.env } =
   const summary =
     role === 'gateway'
       ? 'Run the Paseo A1 OAuth MCP gateway from any working directory.'
+      : role === 'issuer'
+      ? 'Run the standalone OAuth issuer (issuer.json, owner.hash). Put it behind HTTPS; gateways verify its signed tokens.'
       : 'Run the optional Paseo A1 mTLS worker for a second machine from any working directory.';
   return `Usage: a1 ${role} [options]
 
@@ -57,9 +61,20 @@ function checkRoleConfig(role, configDir, source) {
   if (!statSync(configDir).isDirectory()) {
     throw new Error(`Config path is not a directory: ${configDir}`);
   }
+  const external =
+    role === 'gateway' &&
+    (() => {
+      try {
+        return JSON.parse(readFileSync(join(configDir, 'gateway.json'), 'utf8'))?.auth !== undefined;
+      } catch {
+        return false;
+      }
+    })();
   const required =
-    role === 'gateway'
-      ? ['gateway.json', 'targets.json', 'owner.hash']
+    role === 'issuer'
+      ? ['issuer.json', 'owner.hash']
+      : role === 'gateway'
+      ? ['gateway.json', 'targets.json', ...(external ? [] : ['owner.hash'])]
       : ['gateway.json', 'targets.json', 'local.key', 'local.crt', 'peer.crt'];
   const missing = required.filter((f) => !existsSync(join(configDir, f)));
   if (missing.length > 0) {
@@ -100,6 +115,28 @@ function runRole(role, argv, { stdout = process.stdout, stderr = process.stderr,
   });
 
   checkRoleConfig(role, configDir, source);
+
+  if (role === 'issuer') {
+    startIssuer(configDir, {
+      onListening({ settings, server }) {
+        stderr.write(`paseo-a1 issuer listening on http://${settings.listen.host}:${settings.listen.port} (issuer: ${settings.issuer}, config: ${configDir})\n`);
+        server.on('error', (err) => {
+          stderr.write(`Error: ${err?.message || 'Issuer failed'}\n`);
+          process.exit(1);
+        });
+        const stop = () => {
+          setTimeout(() => process.exit(0), 2000).unref();
+          server.close(() => process.exit(0));
+        };
+        process.on('SIGINT', stop);
+        process.on('SIGTERM', stop);
+      },
+    }).catch((e) => {
+      stderr.write(`Error: ${e?.message || 'Issuer failed to start'}\n`);
+      process.exit(1);
+    });
+    return null;
+  }
 
   const { server } = startServer(role, {
     configDir,
@@ -157,7 +194,7 @@ export async function runCli(argv, io = {}) {
     const sub = rest[0];
     if (!sub) stdout.write(mainHelpText({ platform, env }));
     else if (sub === 'init') stdout.write(initHelpText());
-    else if (sub === 'gateway' || sub === 'worker') stdout.write(roleHelpText(sub, { platform, env }));
+    else if (sub === 'gateway' || sub === 'worker' || sub === 'issuer') stdout.write(roleHelpText(sub, { platform, env }));
     else {
       stderr.write(`Unknown command: ${sub}\n\n${mainHelpText({ platform, env })}`);
       return 1;
@@ -167,7 +204,7 @@ export async function runCli(argv, io = {}) {
   if (cmd === 'init') {
     return runInit(rest, io);
   }
-  if (cmd === 'gateway' || cmd === 'worker') {
+  if (cmd === 'gateway' || cmd === 'worker' || cmd === 'issuer') {
     return runRole(cmd, rest, io);
   }
   stderr.write(`Unknown command: ${cmd}\n\n${mainHelpText({ platform, env })}`);

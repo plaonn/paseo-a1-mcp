@@ -1,5 +1,6 @@
 import { isIPv4 } from 'node:net';
 import { TARGET_RE } from './target.js';
+import { loadExternalSettings } from './external-auth.js';
 
 const port = (v, fallback) => {
   const p = v ?? fallback;
@@ -23,11 +24,18 @@ export function loadSettings(raw, role) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('Invalid gateway.json');
   const out = {};
   if (role === 'gateway') {
-    if (typeof raw.issuer !== 'string' || !/^https:\/\/[a-z0-9.-]+$/.test(raw.issuer))
-      throw Error('Invalid gateway.json: issuer must be an https origin without a path');
-    out.issuer = raw.issuer;
     const l = raw.listen ?? {};
     out.listen = { host: l.host ?? '127.0.0.1', port: port(l.port, 9477) };
+    if (raw.auth !== undefined) {
+      // Split deployment: a separate issuer signs tokens, this gateway only verifies them.
+      if (raw.auth?.mode !== 'external') throw Error('Invalid gateway.json: auth.mode must be external');
+      out.external = loadExternalSettings(raw.auth, { port: out.listen.port });
+      out.issuer = out.external.issuer;
+    } else {
+      if (typeof raw.issuer !== 'string' || !/^https:\/\/[a-z0-9.-]+$/.test(raw.issuer))
+        throw Error('Invalid gateway.json: issuer must be an https origin without a path');
+      out.issuer = raw.issuer;
+    }
     if (typeof out.listen.host !== 'string' || !isIPv4(out.listen.host))
       throw Error('Invalid gateway.json: listen.host must be an IPv4 address');
   }

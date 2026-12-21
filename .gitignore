@@ -12,6 +12,8 @@ releases/
 
 # Runtime files live in the operator's runtime directory, never in the repository.
 /gateway.json
+/issuer.json
+/issuer-jwks.json
 /targets.json
 /owner.*
 /tokens.json

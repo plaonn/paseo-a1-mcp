@@ -9,6 +9,7 @@ import { actors, ports, topics, event, daemonFor, targetService, configureTarget
 import { loadSettings } from './settings.js';
 import { profileIdSchema, profileOverridesSchema } from './profiles.js';
 import { oauth, body } from './oauth.js';
+import { externalAuth } from './external-auth.js';
 import { mcpServer, wrap } from '../events/mcp.js';
 import { RpcError } from '../events/base.js';
 import { ToolError } from '../tools.js';
@@ -214,10 +215,14 @@ const methods = {
 
 const DOTS_ONLY_METHODS = new Set(['watch_thread', 'unwatch_thread']);
 
-export function surface(actor, dispatch) {
+// scopes === undefined means an unrestricted caller (the built-in OAuth, or the worker which
+// trusts its mTLS gateway). Otherwise reads need a1:read and writes need a1:write.
+export function surface(actor, dispatch, { scopes } = {}) {
   const target = z.enum(targetNames());
+  const may = (scope) => !scopes || scopes.includes(scope);
   const tools = Object.entries(methods)
     .filter(([name]) => actor === 'dots' || !DOTS_ONLY_METHODS.has(name))
+    .filter(([, [, , write]]) => may(write ? 'a1:write' : 'a1:read'))
     .map(([name, [description, args, write]]) => {
     const schema = z.strictObject({
       target, ...args,
@@ -245,7 +250,7 @@ export function surface(actor, dispatch) {
     };
   });
   const definitions =
-    actor === 'dots' ? targetNames().flatMap((t) => topics.map((topic) => event(t, topic))) : [];
+    actor === 'dots' && may('a1:read') ? targetNames().flatMap((t) => topics.map((topic) => event(t, topic))) : [];
   function change(method, args) {
     if (!definitions.some((d) => d.name === args?.name)) throw new RpcError(-32602, 'unknown event');
     return dispatch({ actor, target: args.name.split('.').at(-1), method, args });
@@ -264,12 +269,13 @@ export function gateway(auth, dispatch) {
     try {
       if (req.headers.origin && req.url !== '/approve' && req.url.startsWith('/mcp'))
         return res.writeHead(403).end();
-      const actor = await auth(req, res);
-      if (!actor) return;
+      const caller = await auth(req, res);
+      if (!caller) return;
+      const { actor, scopes } = typeof caller === 'string' ? { actor: caller } : caller;
       if (req.method !== 'POST') return res.writeHead(405, { Allow: 'POST' }).end();
       const message = JSON.parse(await body(req, MAX_REQUEST_BYTES));
       if (!message || Array.isArray(message)) return res.writeHead(400).end();
-      const { tools, events } = surface(actor, dispatch);
+      const { tools, events } = surface(actor, dispatch, { scopes });
       const server = mcpServer(events, 'paseo', tools, {});
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -412,12 +418,24 @@ export function startServer(role, { configDir = process.cwd(), onListening } = {
       .listen(port, host, () => onListening?.({ role, settings, targets: targetNames(), configDir: baseDir, server }));
   } else {
     const worker = settings.worker ? workerForward(settings.worker, baseDir) : null;
+    let auth;
+    let stopRefresh = () => {};
+    if (settings.external) {
+      const ext = externalAuth(settings.external, { cacheDir: baseDir });
+      stopRefresh = ext.start();
+      auth = ext.handler;
+    } else {
+      auth = oauth(settings.issuer, read('owner.hash', baseDir), join(baseDir, 'tokens.json'), {
+        targets: targetNames,
+      });
+    }
     server = gateway(
-      oauth(settings.issuer, read('owner.hash', baseDir), join(baseDir, 'tokens.json'), { targets: targetNames }),
+      auth,
       (msg) => (worker && msg.target === settings.worker.target ? worker(msg) : local(msg))
     ).listen(settings.listen.port, settings.listen.host, () =>
       onListening?.({ role, settings, targets: targetNames(), configDir: baseDir, server })
     );
+    server.on('close', stopRefresh);
   }
   return { server, settings, configDir: baseDir };
 }

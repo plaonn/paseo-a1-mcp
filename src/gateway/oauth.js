@@ -4,7 +4,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 const random = () => randomBytes(32).toString('base64url');
 export const digest = (s) => createHash('sha256').update(s).digest('base64url');
 const valid = (s) => typeof s === 'string' && /^[\w-]{43}$/.test(s);
-function identify(uri) {
+export function identify(uri) {
   if (uri === 'https://claude.ai/api/mcp/auth_callback') return 'claude';
   if (
     /^https:\/\/chatgpt\.com\/(connector_platform_oauth_redirect|connector\/oauth\/[\w-]{1,150})$/.test(uri)

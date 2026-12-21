@@ -1,0 +1,10 @@
+# Example only: publish a verifying gateway (auth.mode "external") through a named tunnel.
+# Replace the hostname, tunnel and credentials path. Keep the credentials file out of Git.
+# Only the MCP endpoint and its protected-resource metadata are reachable; the rest is 404.
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
+ingress:
+  - hostname: a1.example.com
+    path: ^/(mcp|\.well-known/oauth-protected-resource(/mcp)?)$
+    service: http://127.0.0.1:9477
+  - service: http_status:404

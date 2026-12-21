@@ -1,0 +1,8 @@
+{
+  "issuer": "https://auth.example.com",
+  "listen": { "host": "127.0.0.1", "port": 13500 },
+  "access_token_ttl_seconds": 900,
+  "resources": [
+    { "uri": "https://a1.example.com/mcp", "name": "Paseo A1", "scopes": ["a1:read", "a1:write"] }
+  ]
+}

@@ -10,6 +10,7 @@ Paseo A1 MCP is an **unofficial, agent-first MCP gateway for Paseo**. It is not 
 - Hand off work with `create_task` and `send_followup`. Retries are idempotent by `request_id`, and delivery is reported separately from task success.
 - Exact-turn tracking: `watch_turn`, `get_watch`, `get_turn` and, for the ChatGPT/OpenAI actor, webhook events (`paseo.turn_finished.<target>`, `paseo.attention_required.<target>`, `paseo.thread_event.<target>`). An outcome is `completed` only when the exact turn's live completion was observed; otherwise it is reported as `unknown`. See [turn result recovery limits](docs/turn-receipt.md).
 - Read-only discovery of projects, workspaces, threads, models, agent profiles and usage, plus terminal and workspace-script control and permission responses.
+- Optional separate OAuth issuer: sign in on a small public host while each gateway only verifies short-lived, audience-bound tokens ([split deployment](docs/split-issuer.md)).
 - Optional second machine: a worker process on another host can be connected over mutual TLS ([setup guide](docs/install.md#optional-worker-on-a-second-machine)).
 
 > **Security note.** The tools can start agents, run terminals and scripts, answer permission prompts and kill agents on every configured daemon. Anyone who can approve the OAuth consent page can use them. There is no per-project allow-list. Expose the gateway only behind TLS, keep the owner password secret, and read [Gateway reference](docs/gateway.md) before deploying.
@@ -65,10 +66,21 @@ a1 gateway
 
 For TLS reverse proxy setup, daemon services (`systemd` / `LaunchAgent`), manual `node src/gateway/server.js gateway|worker` usage, and adding a second machine over mTLS (`a1 worker`), see [Install and configure](docs/install.md).
 
+### Optional: separate OAuth issuer
+
+By default the gateway signs you in and issues its own tokens; nothing changes if you keep that. If you want sign-in on a different host, or one sign-in service for several gateways, run `a1 issuer` there and set `auth.mode` to `"external"` in the gateway's `gateway.json`:
+
+- The issuer holds the owner password hash and the signing key, and never talks to a Paseo daemon.
+- The gateway holds neither. On every request it checks the token's signature, issuer, audience (its own `/mcp` URL), expiry and scope (`a1:read`, `a1:write`).
+- The gateway can be published directly at `https://a1.example.com/mcp` through a reverse proxy or a named tunnel, or reached through an outbound-only tunnel.
+
+Setup, example files and checks are in [Split deployment](docs/split-issuer.md).
+
 ## Documentation
 
 - [Install and configure](docs/install.md): CLI options, safe local install and collision handling, TLS reverse proxy, daemon services, manual config files, optional worker on a second machine, verification.
 - [Gateway reference](docs/gateway.md): authentication, tools, thread watching, stopping the service.
+- [Split deployment](docs/split-issuer.md): standalone OAuth issuer (`a1 issuer`), verifying gateway, direct HTTPS or tunnel exposure, scopes, checks and revocation.
 - [Turn result recovery limits](docs/turn-receipt.md): what turn monitoring and delivery receipts can and cannot confirm.
 - Deployment examples live in [`deploy/`](deploy) and [`examples/`](examples). They use placeholder names and documentation-reserved addresses only.
 

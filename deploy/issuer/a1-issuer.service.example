@@ -1,0 +1,20 @@
+# Example only. Adjust User and paths. The Node runtime may be user-local.
+[Unit]
+Description=Paseo A1 OAuth issuer (token issuance only)
+After=network-online.target
+
+[Service]
+User=paseo-a1
+WorkingDirectory=/opt/paseo-a1
+ExecStart=/usr/bin/node bin/a1.js issuer --config-dir /opt/paseo-a1/issuer
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/paseo-a1/issuer
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

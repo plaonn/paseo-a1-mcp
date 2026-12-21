@@ -1,0 +1,9 @@
+{
+  "listen": { "host": "127.0.0.1", "port": 9477 },
+  "auth": {
+    "mode": "external",
+    "issuer": "https://auth.example.com",
+    "resources": ["https://a1.example.com/mcp"],
+    "metadata_origin": "https://a1.example.com"
+  }
+}

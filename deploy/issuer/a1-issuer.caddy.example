@@ -1,0 +1,8 @@
+# Import inside the issuer site block, before its catch-all. Only OAuth endpoints are proxied.
+@a1issuer path /authorize /token /register /revoke /approve /.well-known/oauth-authorization-server /.well-known/jwks.json
+handle @a1issuer {
+	request_body {
+		max_size 64KB
+	}
+	reverse_proxy 127.0.0.1:13500
+}
