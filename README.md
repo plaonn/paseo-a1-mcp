@@ -23,7 +23,13 @@ Paseo A1 MCP is an **unofficial, agent-first MCP gateway for Paseo**. It is not 
 
 ## Single-host quickstart
 
-This package is not published to the public npm registry. Clone the repository and install dependencies locally:
+If a release is listed on npm as [`paseo-a1-mcp`](https://www.npmjs.com/package/paseo-a1-mcp), you can install the `a1` command directly (check `command -v a1` for a name collision first, and never pass `--force`), then go to [step 2](#2-initialize-one-host-and-start-the-gateway):
+
+```sh
+npm install -g --ignore-scripts paseo-a1-mcp
+```
+
+Otherwise, or to run the current source, clone the repository and install dependencies locally:
 
 ```sh
 git clone https://github.com/plaonn/paseo-a1-mcp.git

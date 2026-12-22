@@ -40,7 +40,8 @@ export class State {
 
   #load() {
     try {
-      if (statSync(this.file).mode & 0o077) throw new Error('event state is not owner-only; refusing to use it');
+      // Windows has no POSIX mode bits (always reported as group/other accessible); its ACLs apply instead.
+      if (process.platform !== 'win32' && statSync(this.file).mode & 0o077) throw new Error('event state is not owner-only; refusing to use it');
       return JSON.parse(readFileSync(this.file, 'utf8'));
     } catch (e) {
       if (e.code === 'ENOENT') return empty();
@@ -73,7 +74,7 @@ export class State {
       const out = fn(s);
       const tmp = `${this.file}.tmp-${process.pid}`;
       writeFileSync(tmp, JSON.stringify(s), { mode: 0o600 });
-      const t = openSync(tmp, 'r');
+      const t = openSync(tmp, 'r+'); // Windows refuses fsync on a read-only handle
       fsyncSync(t);
       closeSync(t);
       renameSync(tmp, this.file);

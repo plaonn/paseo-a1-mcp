@@ -1,7 +1,6 @@
 {
   "name": "paseo-a1-mcp",
   "version": "0.5.0",
-  "private": true,
   "description": "Paseo A1 MCP: unofficial, agent-first OAuth gateway that gives AI assistants one MCP connector for several Paseo hosts",
   "repository": {
     "type": "git",
@@ -12,6 +11,15 @@
   "bin": {
     "a1": "./bin/a1.js"
   },
+  "files": [
+    "bin/",
+    "src/",
+    "scripts/",
+    "docs/",
+    "deploy/",
+    "examples/",
+    "README.ko.md"
+  ],
   "engines": {
     "node": ">=22"
   },
@@ -19,7 +27,8 @@
     "start:gateway": "node src/gateway/server.js gateway",
     "start:worker": "node src/gateway/server.js worker",
     "test": "node --test --test-concurrency=1 test/*.test.js",
-    "verify": "npm test"
+    "verify": "npm test",
+    "prepublishOnly": "npm run verify"
   },
   "dependencies": {
     "@getpaseo/client": "0.21.6",

@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -44,10 +44,14 @@ export function readPrivatePasswordFile(file, label = 'Paseo password file') {
   if (!file) return undefined;
   let fd;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    // Windows has neither O_NOFOLLOW/O_NONBLOCK nor POSIX mode bits: refuse links explicitly and
+    // leave access control to the file's ACL (documented in docs/install.md).
+    const windows = process.platform === 'win32';
+    if (windows && !lstatSync(file).isFile()) throw Error();
+    fd = openSync(file, windows ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size < 1 || stat.size > 4096 ||
-        (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) throw Error();
+        (!windows && (stat.mode & 0o077) !== 0) || (process.getuid && stat.uid !== process.getuid())) throw Error();
     const bytes = Buffer.alloc(4097);
     const n = readSync(fd, bytes, 0, bytes.length, 0);
     if (n !== stat.size) throw Error();

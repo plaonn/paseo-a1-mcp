@@ -334,10 +334,10 @@ test('consent safeguards: origin, cookie, ticket reuse and rate limiting', async
 test('issuer key is private, persists across restarts, and the gateway survives an issuer outage', async (t) => {
   const p = await pair(t);
   const keyFile = join(p.dir, 'issuer', 'signing-key.pem');
-  assert.equal(statSync(keyFile).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(statSync(keyFile).mode & 0o777, 0o600);
   const { grant } = await p.login({ redirect_uri: CHATGPT });
   const { access_token } = await (await p.form('/token', grant)).json();
-  assert.equal(statSync(join(p.dir, 'issuer-jwks.json')).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(statSync(join(p.dir, 'issuer-jwks.json')).mode & 0o777, 0o600);
 
   // A restarted issuer keeps the key (tokens stay valid); a restarted gateway uses the cached key set
   // even if the issuer is unreachable, and never fetches from anything but the issuer.

@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { digest } from '../src/gateway/oauth.js';
 import { version } from '../src/version.js';
@@ -27,7 +27,11 @@ import { FakeDaemon } from './fake-daemon.mjs';
 const REPO_ROOT = resolve('.');
 const BIN = resolve('bin/a1.js');
 const SERVER_ENTRY = resolve('src/gateway/server.js');
-const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+// Node refuses to spawn npm.cmd without a shell, so run npm's own CLI script on Windows.
+const runNpm = (args, opts) =>
+  process.platform === 'win32'
+    ? spawnSync(process.execPath, [join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'), ...args], opts)
+    : spawnSync('npm', args, opts);
 
 const freePort = () =>
   new Promise((ok) => {
@@ -630,7 +634,7 @@ test('package.json bin install refuses to overwrite an existing a1 command, whil
   const work = mkTempDir(t, 'a1-bin-');
 
   // 1. Local npm exec works inside repo checkout without global install
-  const execRes = spawnSync(NPM, ['exec', '--no', '--', 'a1', '--version'], {
+  const execRes = runNpm(['exec', '--no', '--', 'a1', '--version'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     timeout: 20000,
@@ -646,8 +650,7 @@ test('package.json bin install refuses to overwrite an existing a1 command, whil
   const sentinel = '#!/bin/sh\necho EXISTING_A1_PROGRAM\n';
   writeFileSync(existingBin, sentinel, { mode: 0o755 });
 
-  const collideInstall = spawnSync(
-    NPM,
+  const collideInstall = runNpm(
     ['install', '-g', '--ignore-scripts', '--prefix', collidePrefix, REPO_ROOT],
     { cwd: work, encoding: 'utf8', timeout: 30000 }
   );
@@ -661,14 +664,16 @@ test('package.json bin install refuses to overwrite an existing a1 command, whil
   // 3. Clean isolated prefix installs `a1` bin cleanly and launches gateway from an unrelated cwd
   const cleanPrefix = join(work, 'clean-prefix');
   mkdirSync(cleanPrefix, { recursive: true });
-  const cleanInstall = spawnSync(
-    NPM,
+  const cleanInstall = runNpm(
     ['install', '-g', '--ignore-scripts', '--prefix', cleanPrefix, REPO_ROOT],
     { cwd: work, encoding: 'utf8', timeout: 30000 }
   );
   assert.equal(cleanInstall.status, 0, cleanInstall.stderr);
   const installedA1 = process.platform === 'win32' ? join(cleanPrefix, 'a1.cmd') : join(cleanPrefix, 'bin', 'a1');
-  const ver = spawnSync(installedA1, ['--version'], { cwd: work, encoding: 'utf8', timeout: 20000 });
+  const ver =
+    process.platform === 'win32'
+      ? spawnSync(`"${installedA1}" --version`, { cwd: work, encoding: 'utf8', timeout: 20000, shell: true })
+      : spawnSync(installedA1, ['--version'], { cwd: work, encoding: 'utf8', timeout: 20000 });
   assert.equal(ver.status, 0, ver.stderr);
   assert.equal(ver.stdout.trim(), `paseo-a1-mcp ${version}`);
 
@@ -682,7 +687,12 @@ test('package.json bin install refuses to overwrite an existing a1 command, whil
   writeFileSync(join(cfgDir, 'targets.json'), JSON.stringify({ alpha: { port: 6767, server: 'srv-a' } }));
   writeFileSync(join(cfgDir, 'owner.hash'), digest('fixture'));
 
-  const child = spawn(installedA1, ['gateway', '--config-dir', cfgDir], {
+  // On Windows the .cmd shim needs a shell, and killing that shell would orphan the gateway: run the installed script.
+  const [cmd, ...pre] =
+    process.platform === 'win32'
+      ? [process.execPath, join(cleanPrefix, 'node_modules', 'paseo-a1-mcp', 'bin', 'a1.js')]
+      : [installedA1];
+  const child = spawn(cmd, [...pre, 'gateway', '--config-dir', cfgDir], {
     cwd: unrelatedCwd,
     env: { ...process.env, PASEO_A1_CONFIG_DIR: '' },
     stdio: 'ignore',

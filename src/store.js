@@ -36,7 +36,7 @@ export class Store {
   #persist() {
     const tmp = `${this.file}.tmp-${process.pid}`;
     writeFileSync(tmp, JSON.stringify({ version: 2, records: this.records }, null, 1), { mode: 0o600 });
-    const fd = openSync(tmp, 'r');
+    const fd = openSync(tmp, 'r+'); // Windows refuses fsync on a read-only handle
     fsyncSync(fd);
     closeSync(fd);
     renameSync(tmp, this.file);

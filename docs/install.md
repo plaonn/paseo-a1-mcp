@@ -6,7 +6,7 @@ Requirements: Node.js 22 or newer, at least one Paseo daemon reachable on loopba
 
 ## 1. Get the code and check it
 
-This package is intentionally `"private": true` and is not published to npm. Install directly from the local checkout:
+If a release is listed on npm as [`paseo-a1-mcp`](https://www.npmjs.com/package/paseo-a1-mcp), `npm install -g --ignore-scripts paseo-a1-mcp` installs the `a1` command; the collision rules below apply to it too. To install from a local checkout instead:
 
 ```sh
 git clone https://github.com/plaonn/paseo-a1-mcp.git
@@ -74,6 +74,12 @@ printf '%s\n' "$YOUR_OWNER_PASSWORD" | a1 init \
   --daemon-port 6767 \
   --owner-password-stdin
 ```
+
+#### Windows
+
+- Windows has no POSIX mode bits, so the `0600`/`0700` checks described in this guide are not performed there. `a1` does not inspect ACLs. Keep the config directory and password files inside your user profile (the default `%LOCALAPPDATA%\paseo-a1` is) and do not share those folders with other accounts.
+- `hostCacheBinary` must point to a real executable; `.cmd` and `.bat` shims are not supported.
+- The automated tests run on Windows against a fake daemon only. A real Paseo daemon on Windows has not been checked.
 
 ### Runtime directory layout (and manual setup)
 
@@ -215,4 +221,4 @@ Both machines must run the same commit of this repository and Node 22 or newer.
 
 ## What was checked
 
-The steps above were exercised in isolated temporary directories with fake daemons only: `npm ci --ignore-scripts`, `npm run verify`, `a1 init` (auto-detecting `serverId`, safe directory/git/overwrite/secret guards), `a1 gateway --config-dir …` and `a1 worker --config-dir …` from unrelated working directories, safe `package.json` `bin` installation and `a1` name-collision non-overwrite behavior, the owner-password helper, the OAuth flow (consent, wrong and correct password, token), `tools/list`, and `list_projects`. Real Paseo daemons, a public HTTPS hostname, the reverse proxy examples, systemd, LaunchAgent, and Windows runtime execution were not exercised.
+The steps above were exercised in isolated temporary directories with fake daemons only: `npm ci --ignore-scripts`, `npm run verify`, `a1 init` (auto-detecting `serverId`, safe directory/git/overwrite/secret guards), `a1 gateway --config-dir …` and `a1 worker --config-dir …` from unrelated working directories, safe `package.json` `bin` installation and `a1` name-collision non-overwrite behavior, the owner-password helper, the OAuth flow (consent, wrong and correct password, token), `tools/list`, and `list_projects`. Real Paseo daemons, a public HTTPS hostname, the reverse proxy examples, systemd and LaunchAgent were not exercised. CI (`.github/workflows/ci.yml`) runs the same test suite on Linux, macOS and Windows, and installs the packed npm tarball on each.

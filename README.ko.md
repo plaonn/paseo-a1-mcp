@@ -23,7 +23,13 @@ Paseo A1 MCP는 **비공식, 에이전트 우선(agent-first) Paseo MCP 게이�
 
 ## 단일 호스트 빠른 시작
 
-이 패키지는 공개 npm 레지스트리에 배포하지 않는다. 저장소를 받아 로컬에서 의존성을 설치한다.
+npm에 [`paseo-a1-mcp`](https://www.npmjs.com/package/paseo-a1-mcp) 릴리스가 올라와 있으면 `a1` 명령을 바로 설치하고 2단계(설정 초기화)로 넘어갈 수 있다. 먼저 `command -v a1`로 이름 충돌을 확인하고 `--force`는 쓰지 않는다.
+
+```sh
+npm install -g --ignore-scripts paseo-a1-mcp
+```
+
+릴리스가 없거나 현재 소스를 실행하려면 저장소를 받아 로컬에서 의존성을 설치한다.
 
 ```sh
 git clone https://github.com/plaonn/paseo-a1-mcp.git

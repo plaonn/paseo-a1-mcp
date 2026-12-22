@@ -15,9 +15,11 @@ test('private optional password and redacted rejection', (t) => {
   const config = loadConfig(env);
   assert.equal(config.daemonPassword, value);
   assert.ok(!JSON.stringify(config).includes(value));
-  chmodSync(path, 0o644);
-  assert.throws(() => loadConfig(env), (e) => !e.message.includes(value) && e.message.includes('owner-only'));
-  chmodSync(path, 0o600);
+  if (process.platform !== 'win32') {
+    chmodSync(path, 0o644);
+    assert.throws(() => loadConfig(env), (e) => !e.message.includes(value) && e.message.includes('owner-only'));
+    chmodSync(path, 0o600);
+  }
   const symlink = join(d, 'link');
   symlinkSync(path, symlink);
   assert.throws(() => loadConfig({ PASEO_BRIDGE_DAEMON_PASSWORD_FILE: symlink }));
