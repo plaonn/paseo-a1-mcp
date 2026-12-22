@@ -42,3 +42,8 @@ jobs:
           npm init -y > /dev/null
           npm install --ignore-scripts ../paseo-a1-mcp-*.tgz
           npx --no-install a1 --version
+      - name: Publish dry run must not need npm to rewrite package.json
+        run: |
+          npm publish --dry-run --ignore-scripts > publish.log 2>&1 || true  # an already published version is fine here
+          cat publish.log
+          ! grep -q 'auto-corrected' publish.log

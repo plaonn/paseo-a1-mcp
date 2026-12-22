@@ -40,7 +40,7 @@ npm run verify   # runs against a fake daemon; no real Paseo daemon or service i
 
 ### 1. Run `a1` locally (or install the `a1` bin safely)
 
-`package.json` exposes the `a1` CLI via `"bin": { "a1": "./bin/a1.js" }`.
+`package.json` exposes the `a1` CLI via `"bin": { "a1": "bin/a1.js" }`.
 
 - **Safest local run (no global install, never touches your `PATH`):**
   - From inside the checkout: `npx --no-install a1 …` (or `npm exec --no -- a1 …`), or

@@ -40,7 +40,7 @@ npm run verify   # 모의 데몬만 사용한다. 실제 Paseo 데몬이나 서�
 
 ### 1. `a1` 안전 실행 및 선택적 로컬 설치
 
-`package.json`은 `"bin": { "a1": "./bin/a1.js" }`로 `a1` 명령을 제공한다.
+`package.json`은 `"bin": { "a1": "bin/a1.js" }`로 `a1` 명령을 제공한다.
 
 - **전역 설치 없이 안전하게 실행(기존 `PATH`를 건드리지 않음):**
   - 저장소 안에서: `npx --no-install a1 …` (또는 `npm exec --no -- a1 …`)

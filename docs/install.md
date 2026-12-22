@@ -19,7 +19,7 @@ npm run verify
 
 ### Safe local execution and optional `a1` bin install
 
-`package.json` defines `"bin": { "a1": "./bin/a1.js" }`.
+`package.json` defines `"bin": { "a1": "bin/a1.js" }`.
 
 - **Run locally without installing into a global `PATH`:**
   - Inside the checkout: `npx --no-install a1 …` or `npm exec --no -- a1 …`
