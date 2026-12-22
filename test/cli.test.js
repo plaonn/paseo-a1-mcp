@@ -7,10 +7,8 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -22,6 +20,7 @@ import { digest } from '../src/gateway/oauth.js';
 import { version } from '../src/version.js';
 import { defaultConfigDir, resolveConfigDir } from '../src/cli/paths.js';
 import { runInit } from '../src/cli/init.js';
+import { mkTempDir, stopAfter } from './cleanup.mjs';
 import { FakeDaemon } from './fake-daemon.mjs';
 
 const REPO_ROOT = resolve('.');
@@ -40,12 +39,6 @@ const freePort = () =>
       s.close(() => ok(port));
     });
   });
-
-function mkTempDir(t, prefix) {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
 
 function runBin(args, { cwd = tmpdir(), env = {}, input } = {}) {
   return spawnSync(process.execPath, [BIN, ...args], {
@@ -165,15 +158,15 @@ async function mcpCall(base, accessToken, method, params = {}) {
 test('defaultConfigDir and resolveConfigDir honor platform defaults and precedence (never cwd)', () => {
   assert.equal(
     defaultConfigDir({ platform: 'darwin', env: {}, home: '/Users/demo' }),
-    '/Users/demo/Library/Application Support/paseo-a1'
+    join('/Users/demo/Library/Application Support/paseo-a1')
   );
   assert.equal(
     defaultConfigDir({ platform: 'linux', env: {}, home: '/home/demo' }),
-    '/home/demo/.config/paseo-a1'
+    join('/home/demo/.config/paseo-a1')
   );
   assert.equal(
     defaultConfigDir({ platform: 'linux', env: { XDG_CONFIG_HOME: '/custom/cfg' }, home: '/home/demo' }),
-    '/custom/cfg/paseo-a1'
+    join('/custom/cfg/paseo-a1')
   );
   assert.equal(
     defaultConfigDir({ platform: 'win32', env: { LOCALAPPDATA: 'C:/Users/demo/AppData/Local' }, home: 'C:/Users/demo' }),
@@ -374,7 +367,7 @@ test('single-host E2E: a1 init (auto-detects FakeDaemon serverId) -> a1 gateway 
     env: { ...process.env, PASEO_A1_CONFIG_DIR: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  t.after(() => child.kill());
+  stopAfter(t, child);
 
   let stderrBuf = '';
   child.stderr.on('data', (d) => { stderrBuf += d.toString('utf8'); });
@@ -476,7 +469,7 @@ test('a1 init with --owner-password-file and --daemon-password-file connects to 
     env: { ...process.env, PASEO_A1_CONFIG_DIR: '' },
     stdio: 'ignore',
   });
-  t.after(() => child.kill());
+  stopAfter(t, child);
   assert.ok(await waitForGateway(listenPort, child), 'gateway did not start');
 
   const base = `http://127.0.0.1:${listenPort}`;
@@ -516,7 +509,7 @@ test('a1 gateway and a1 worker fail cleanly on missing config, and direct node s
     cwd: otherCwd,
     stdio: 'ignore',
   });
-  t.after(() => direct.kill());
+  stopAfter(t, direct);
   assert.ok(await waitForGateway(port, direct), 'direct server.js --config-dir did not start');
   assert.deepEqual(readdirSync(otherCwd), []);
 });
@@ -582,7 +575,7 @@ test('a1 worker --config-dir starts from unrelated cwd and serves mTLS calls whe
     env: { ...process.env, PASEO_A1_CONFIG_DIR: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  t.after(() => child.kill());
+  stopAfter(t, child);
 
   let stderrBuf = '';
   child.stderr.on('data', (d) => { stderrBuf += d.toString('utf8'); });
@@ -697,7 +690,7 @@ test('package.json bin install refuses to overwrite an existing a1 command, whil
     env: { ...process.env, PASEO_A1_CONFIG_DIR: '' },
     stdio: 'ignore',
   });
-  t.after(() => child.kill());
+  stopAfter(t, child);
   assert.ok(await waitForGateway(port, child), 'installed prefix a1 gateway did not start');
   assert.deepEqual(readdirSync(unrelatedCwd), []);
 });

@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { mkTempDir, stopAfter } from './cleanup.mjs';
 import { digest } from '../src/gateway/oauth.js';
 import { loadSettings } from '../src/gateway/settings.js';
 import { configureTargets, ports, targetNames } from '../src/gateway/target.js';
@@ -49,14 +49,13 @@ test('configureTargets rejects empty, duplicate, malformed names and bad ports; 
 });
 
 test('installed entry point: gateway role starts from config files only and serves OAuth discovery and consent', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'a1-entry-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = mkTempDir(t, 'a1-entry-');
   const port = await freePort();
   writeFileSync(join(dir, 'gateway.json'), JSON.stringify({ issuer: 'https://a1.example.com', listen: { port } }));
   writeFileSync(join(dir, 'targets.json'), JSON.stringify({ alpha: { port: 6767, server: 'srv-alpha' } }));
   writeFileSync(join(dir, 'owner.hash'), digest('fixture'));
   const child = spawn(process.execPath, [entry, 'gateway'], { cwd: dir, stdio: 'ignore' });
-  t.after(() => child.kill());
+  stopAfter(t, child);
   const base = 'http://127.0.0.1:' + port;
   let up = false;
   for (let i = 0; i < 50 && !up; i++) {
@@ -89,15 +88,13 @@ test('installed entry point: gateway role starts from config files only and serv
 });
 
 test('installed entry point: refuses to start without gateway.json or with an unknown role', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'a1-entry-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = mkTempDir(t, 'a1-entry-');
   for (const role of ['gateway', 'worker', 'unknown'])
     assert.notEqual(spawnSync(process.execPath, [entry, role], { cwd: dir, stdio: 'ignore' }).status, 0);
 });
 
 test('installed entry point: starts (and fails loudly) when launched through a symlinked path', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'a1-entry-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = mkTempDir(t, 'a1-entry-');
   const link = join(dir, 'server-link.js');
   symlinkSync(entry, link);
   // An unlinked-path guard would exit 0 silently; a working entry rejects the missing config.
