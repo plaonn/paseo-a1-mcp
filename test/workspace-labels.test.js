@@ -300,3 +300,18 @@ test('concurrent catalog creation preserves the native winning color and reports
   assert.deepEqual(result.workspace_label, { state: 'applied', name: DEFAULT_LABELS.claude.name, color: 'blue', color_conflict: true, requested_color: DEFAULT_LABELS.claude.color });
   assert.equal(fake.labelCatalog.find(x => x.name === DEFAULT_LABELS.claude.name).color, 'blue');
 });
+
+test('unreadable label default skips labels without blocking creation or retry', async (t) => {
+  const { dir, run, create, writes, fake } = await setup(t);
+  const state = join(dir, 'claude', 'alpha', 'workspace-label-default.json');
+  mkdirSync(join(dir, 'claude', 'alpha'), { recursive: true });
+  writeFileSync(state, '{');
+  assert.equal((await run('get_workspace_label_default', {})).error.code, 'state_unavailable');
+  assert.equal((await run('set_workspace_label_default', { name: 'Test', color: 'blue', request_id: 'bad_state_001', expected_revision: 'bad' })).error.code, 'state_unavailable');
+  const result = await create('corrupt_req_001');
+  assert.deepEqual(result.workspace_label, { state: 'skipped', reason: 'default_unavailable' });
+  assert.equal(result.delivery_state, 'accepted_queued');
+  assert.equal((await create('corrupt_req_001')).delivery_state, 'accepted_queued');
+  assert.equal(writes().length, 0);
+  assert.equal(fake.sends.length, 1);
+});

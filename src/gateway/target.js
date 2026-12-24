@@ -430,12 +430,17 @@ export function targetService({ name, server, dir, actor, hostCacheBinary, works
       }
       const agentId = randomUUID();
       // Only a new root workspace is ever labeled. A workspace_id create never touches labels.
-      const wantedLabel = hasProject ? defaults.get().value : null;
+      let wantedLabel = null;
+      let labelUnavailable = false;
+      if (hasProject) {
+        try { wantedLabel = defaults.get().value; } catch { labelUnavailable = true; }
+      }
       const claim = await creation.reserve(a.request_id, {
         agentId,
         payloadHash: hash,
         watchIntent: actor === 'dots' && a.thread_watch?.enabled !== false ? 'pending' : 'disabled',
-        ...(wantedLabel ? { workspaceLabel: { state: 'not_attempted', ...wantedLabel } } : {}),
+        ...(wantedLabel ? { workspaceLabel: { state: 'not_attempted', ...wantedLabel } }
+          : labelUnavailable ? { workspaceLabel: { state: 'skipped', reason: 'default_unavailable' } } : {}),
         ...(resolved
           ? {
               profile: resolved.profileSummary,
