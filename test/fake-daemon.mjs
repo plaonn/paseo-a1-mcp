@@ -27,6 +27,11 @@ export class FakeDaemon {
     this.agents = []; // agent snapshots
     this.workspaces = []; // workspace descriptors
     this.projects = []; // project descriptors
+    this.labelCatalog = []; // [{ name, color }]
+    this.labelCatalogRace = null;
+    this.labelMode = 'ok'; // ok | reject | error | hang
+    this.omitWorkspaceMetadata = false;
+    this.workspaceReuse = null; // descriptor id that workspace.create hands back instead of a new one
     this.agentProfiles = []; // AgentProfile[]
     this.daemonConfigExtra = {}; // extra config fields to test least-privilege stripping
     this.availableProviders = []; // [{ provider, available }]
@@ -179,10 +184,11 @@ export class FakeDaemon {
       case 'workspace.create.request': {
         if (!this.handleCreates) return undefined;
         const proj = this.projects.find((p) => p.projectId === m.source?.projectId);
-        const wsId = `wks_fake${String(this.nextWsSeq++).padStart(12, '0')}`;
+        const wsId = m.workspaceId ?? `wks_fake${String(this.nextWsSeq++).padStart(12, '0')}`;
         const wsDir = m.source?.kind === 'directory' ? m.source.path : `${m.source?.cwd ?? '/repo'}/.wt/${wsId}`;
         const wsDesc = {
           id: wsId,
+          ...(m.metadata && !this.omitWorkspaceMetadata ? { metadata: m.metadata } : {}),
           projectId: m.source?.projectId ?? 'prj_default001',
           projectDisplayName: proj?.projectDisplayName ?? 'Project',
           projectRootPath: proj?.projectRootPath ?? m.source?.cwd ?? '/repo',
@@ -196,11 +202,12 @@ export class FakeDaemon {
           createdAt: '2026-12-18T00:00:00.000Z',
           updatedAt: '2026-12-18T00:00:00.000Z',
         };
-        this.workspaces.push(wsDesc);
+        const reused = this.workspaces.find((w) => w.id === this.workspaceReuse);
+        if (!reused) this.workspaces.push(wsDesc);
         let ag = null;
         if (m.agent) {
           const cfg = m.agent.config ?? {};
-          ag = agentSnapshot(m.agent.agentId, wsId, 'idle', {
+          ag = agentSnapshot(m.agent.agentId, reused?.id ?? wsId, 'idle', {
             provider: cfg.provider,
             cwd: wsDir,
             model: cfg.model ?? null,
@@ -214,11 +221,33 @@ export class FakeDaemon {
           this.agents.push(ag);
         }
         return reply('workspace.create.response', {
-          workspace: wsDesc,
+          workspace: reused ?? wsDesc,
           ...(ag ? { agent: ag } : {}),
           setupTerminalId: null,
           error: null,
         });
+      }
+      case 'workspace.label.list.request': {
+        return reply('workspace.label.list.response', {
+          labels: this.labelCatalog,
+          sync: { mode: 'snapshot', generation: 'g1', headSeq: 0, removals: [] },
+        });
+      }
+      case 'workspace.label.assignment.set.request': {
+        if (this.labelMode === 'hang') return undefined;
+        if (this.labelMode === 'reject' || this.labelMode === 'error') {
+          return this.#send(ws, { type: 'rpc_error', payload: { requestId: rid, code: this.labelMode === 'reject' ? 'workspace_not_found' : 'internal_error', error: 'label rejected by fixture', requestType: m.type } });
+        }
+        if (this.labelCatalogRace) this.labelCatalog.push(this.labelCatalogRace);
+        const key = (n) => n.toLowerCase();
+        let label = this.labelCatalog.find((l) => key(l.name) === key(m.label.name));
+        if (!label) this.labelCatalog.push((label = { ...m.label }));
+        const w = this.workspaces.find((x) => x.id === m.workspaceId);
+        const set = new Set(w.labels ?? []);
+        if (m.assigned) set.add(label.name);
+        else set.delete(label.name);
+        w.labels = [...set];
+        return reply('workspace.label.assignment.set.response', { label, workspaceLabels: w.labels });
       }
       case 'agent.create.request': {
         if (!this.handleCreates) return undefined;
@@ -259,10 +288,13 @@ export class FakeDaemon {
       case 'fetch_workspaces_request': {
         let list = [...this.workspaces];
         if (m.filter?.projectId) list = list.filter((w) => w.projectId === m.filter.projectId);
+        const limit = m.page?.limit ?? 200;
+        const start = m.page?.cursor ? Number(m.page.cursor) : 0;
+        const hasMore = start + limit < list.length;
         return reply('fetch_workspaces_response', {
-          entries: list,
+          entries: list.slice(start, start + limit),
           emptyProjects: [],
-          pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+          pageInfo: { nextCursor: hasMore ? String(start + limit) : null, prevCursor: null, hasMore },
           subscriptionId: null,
         });
       }

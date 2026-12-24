@@ -1,6 +1,7 @@
 import { isIPv4 } from 'node:net';
 import { TARGET_RE } from './target.js';
 import { loadExternalSettings } from './external-auth.js';
+import { loadLabelSettings } from './labels.js';
 
 const port = (v, fallback) => {
   const p = v ?? fallback;
@@ -20,9 +21,12 @@ const port = (v, fallback) => {
 //       "servername": "worker.a1.internal"                  // DNS SAN of the worker certificate
 //     }
 //   }
+// Either role may add "workspaceLabels" (see labels.js): the name and color that
+// mark workspaces created for each actor on the daemons this process reaches.
 export function loadSettings(raw, role) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('Invalid gateway.json');
   const out = {};
+  if (raw.workspaceLabels !== undefined) out.workspaceLabels = loadLabelSettings(raw.workspaceLabels);
   if (role === 'gateway') {
     const l = raw.listen ?? {};
     out.listen = { host: l.host ?? '127.0.0.1', port: port(l.port, 9477) };

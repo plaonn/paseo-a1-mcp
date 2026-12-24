@@ -97,3 +97,11 @@ Pre-1.0. Tool names, configuration files and state layout can still change betwe
 ## License
 
 [MIT](LICENSE). Third-party dependencies keep their own licenses.
+
+### Workspace labels
+
+When a daemon supports workspace labels, creation lifecycle and entity metadata, `create_task` attempts to label a newly created worktree workspace with the authenticated actor's default. The gateway verifies a reserved workspace ID and an operation-specific creation marker before assigning; existing workspaces, directory workspaces and unverified results are not labeled. `workspace_label` reports the separate outcome (`applied`, `failed`, `unknown`, `skipped`, or `unsupported`). If an existing catalog name has another color, the catalog color wins and the result reports the conflict. Labels are display metadata and do not grant permissions.
+
+`list_workspaces` includes labels; its optional `label` filter matches the complete normalized name case-insensitively and reports `truncated` if its bounded scan cannot include all results. Labels are `null` when unsupported.
+
+`get_workspace_label_default` reads the authenticated actor's default for the selected target. `set_workspace_label_default` requires `name`, a supported `color`, a unique `request_id`, and the `expected_revision` returned by the read. A stale revision is rejected; retry an uncertain request with exactly the same inputs and request ID. Defaults are scoped to actor and target, including remote worker targets, persist across process restarts, and affect future workspace creation only. `gateway.json` may supply initial defaults in `workspaceLabels` keyed by `dots` and `claude`; persisted settings take precedence. A lock left by an interrupted process blocks changes until the operator verifies no writer is running and removes that target's `.lock` directory. The two actor families identify the authenticated integration, not individual assistants within that family.

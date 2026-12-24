@@ -165,7 +165,7 @@ for (const [actor, redirect_uri] of [
 
     // The verified token reaches the real MCP surface.
     const list = await (await p.mcp(tokens.access_token, 'tools/list')).json();
-    assert.equal(list.result.tools.length, actor === 'dots' ? 29 : 27);
+    assert.equal(list.result.tools.length, actor === 'dots' ? 31 : 29);
     assert.equal(Boolean(list.result.tools.find((x) => x.name === 'watch_thread')), actor === 'dots');
     const events = await (await p.mcp(tokens.access_token, 'events/list')).json();
     assert.equal(events.result.events.length, actor === 'dots' ? 3 : 0);

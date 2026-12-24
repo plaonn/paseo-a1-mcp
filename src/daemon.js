@@ -40,7 +40,7 @@ function defaultCreateClient(config) {
   };
 }
 
-function withTimeout(promise, ms, what) {
+export function withTimeout(promise, ms, what) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new DaemonError('timeout', `${what} timed out`)), ms);

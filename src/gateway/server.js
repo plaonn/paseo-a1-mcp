@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { actors, ports, topics, event, daemonFor, targetService, configureTargets, targetNames } from './target.js';
 import { loadSettings } from './settings.js';
+import { LABEL_COLORS } from './labels.js';
 import { profileIdSchema, profileOverridesSchema } from './profiles.js';
 import { oauth, body } from './oauth.js';
 import { externalAuth } from './external-auth.js';
@@ -55,14 +56,17 @@ const permissionResponse = z.discriminatedUnion('behavior', [
 ]);
 
 const methods = {
+  get_workspace_label_default: ['Read this authenticated actor’s future workspace label default for this target. The revision is required for an update; defaults are scoped per actor and target.', {}],
+  set_workspace_label_default: ['Change this authenticated actor’s future workspace label default for this target only. Read first and send its revision; retry with the same request_id and input.', { name: z.string().min(1).max(64), color: z.enum(LABEL_COLORS), request_id: id, expected_revision: z.string().min(1).max(128) }, true],
   list_projects: ['List projects and available providers on this daemon.', {}],
   list_workspaces: [
-    'List workspaces on this daemon, optionally filtered by project_id.',
+    'List workspaces on this daemon with their labels, optionally filtered by project_id or by one label name (case-insensitive). labels is null when the daemon does not support them.',
     {
       project_id: id.optional(),
       include_background: z.boolean().optional(),
       include_archived: z.boolean().optional(),
       limit: z.int().min(1).max(500).optional(),
+      label: z.string().min(1).max(256).refine((v) => v.trim()).optional(),
     },
   ],
   list_models: [
@@ -113,7 +117,7 @@ const methods = {
     true,
   ],
   create_task: [
-    'Create an agent in a new root workspace (project_id; defaults to foreground FG when background is omitted or false, background BG only when background: true) or existing workspace (workspace_id; omitting background preserves workspace visibility), send the first task and monitor it. Keep request_id unchanged on retry. Specify either profile_id (from list_profiles on the same target, with optional overrides) or exact model (from list_models). background (FG/BG) is independent of profile.',
+    'Create an agent in a new root workspace (project_id; defaults to foreground FG when background is omitted or false, background BG only when background: true) or existing workspace (workspace_id; omitting background preserves workspace visibility), send the first task and monitor it. Keep request_id unchanged on retry. Specify either profile_id (from list_profiles on the same target, with optional overrides) or exact model (from list_models). background (FG/BG) is independent of profile. A verified new worktree may receive this authenticated actor\'s default label; see workspace_label for the outcome, separate from delivery. Existing workspaces are never relabeled.',
     {
       project_id: id.optional(),
       workspace_id: id.optional(),
@@ -218,6 +222,7 @@ const DOTS_ONLY_METHODS = new Set(['watch_thread', 'unwatch_thread']);
 // scopes === undefined means an unrestricted caller (the built-in OAuth, or the worker which
 // trusts its mTLS gateway). Otherwise reads need a1:read and writes need a1:write.
 export function surface(actor, dispatch, { scopes } = {}) {
+  if (!actors.includes(actor)) throw Error('untrusted actor');
   const target = z.enum(targetNames());
   const may = (scope) => !scopes || scopes.includes(scope);
   const tools = Object.entries(methods)
@@ -239,7 +244,7 @@ export function surface(actor, dispatch, { scopes } = {}) {
       name,
       description,
       inputSchema,
-      annotations: { readOnlyHint: !write, destructiveHint: !!write, openWorldHint: !!write },
+      annotations: { readOnlyHint: !write, destructiveHint: name === 'set_workspace_label_default' ? false : !!write, openWorldHint: !!write },
       handler: wrap(async (input) => {
         const parsed = schema.safeParse(input);
         if (!parsed.success) throw new ToolError('invalid_argument', 'Invalid or missing parameter');
@@ -326,12 +331,15 @@ function workerForward({ host, port, servername, target }, baseDir) {
       request.end(JSON.stringify(msg));
     });
 }
-export function localTargets(config, { stateDir = 'state' } = {}) {
+export function localTargets(config, { stateDir = 'state', workspaceLabels = {} } = {}) {
   const routes = new Map();
   for (const [name, opts] of Object.entries(config)) {
     const daemon = daemonFor(name, opts.password);
     for (const actor of actors) {
-      const service = targetService({ ...opts, name, actor, dir: stateDir }, daemon);
+      const service = targetService(
+        { ...opts, name, actor, dir: stateDir, workspaceLabel: workspaceLabels[actor] },
+        daemon
+      );
       routes.set(actor + '/' + name, service);
       const loop = async () => {
         try {
@@ -385,7 +393,7 @@ export function startServer(role, { configDir = process.cwd(), onListening } = {
     Object.fromEntries(Object.entries(targets).map(([name, t]) => [name, t.port])),
     role === 'gateway' && settings.worker ? [settings.worker.target] : []
   );
-  const local = localTargets(targets, { stateDir: join(baseDir, 'state') });
+  const local = localTargets(targets, { stateDir: join(baseDir, 'state'), workspaceLabels: settings.workspaceLabels });
   let server;
   if (role === 'worker') {
     const { target, host, port } = settings.worker;

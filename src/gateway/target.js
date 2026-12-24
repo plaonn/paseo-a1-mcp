@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { loadConfig, ID_RE } from '../config.js';
 import { Daemon, DaemonError } from '../daemon.js';
@@ -16,6 +16,7 @@ import {
   summarizeObservedAgent,
   validateProfileInputs,
 } from './profiles.js';
+import { assignLabel, DEFAULT_LABELS, labelKey, labelsSupported, scanWorkspaces, LabelDefaults } from './labels.js';
 
 // Target registry, filled once at startup from the operator's configuration.
 // `ports` holds daemons this process reaches on loopback; `remotes` holds
@@ -85,7 +86,9 @@ async function models(c, provider) {
     fail('unknown_provider');
   return (await c.providers.listModels(provider)).models.map((m) => provider + '/' + m.id);
 }
-export function targetService({ name, server, dir, actor, hostCacheBinary }, daemon, deps = {}) {
+export function targetService({ name, server, dir, actor, hostCacheBinary, workspaceLabel }, daemon, deps = {}) {
+  if (!actors.includes(actor)) throw Error('untrusted actor');
+  const defaults = new LabelDefaults(join(dir, actor, name, 'workspace-label-default.json'), workspaceLabel ?? DEFAULT_LABELS[actor]);
   const base = join(dir, actor, name);
   const scope = actor + '/' + name;
   const allowAgents = new Set();
@@ -336,6 +339,8 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
       // so users can still unwatch threads whose agent was deleted or whose daemon is unreachable.
       return threadWatch.unwatchThread(a);
     }
+    if (method === 'get_workspace_label_default') return { ...defaults.get(), scope: 'actor_target' };
+    if (method === 'set_workspace_label_default') return { ...defaults.set(a), scope: 'actor_target' };
     if (method === 'create_task') {
       const hasProject = Boolean(a.project_id);
       const hasWorkspace = Boolean(a.workspace_id);
@@ -424,10 +429,13 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
         agentConfig = { provider: a.model };
       }
       const agentId = randomUUID();
+      // Only a new root workspace is ever labeled. A workspace_id create never touches labels.
+      const wantedLabel = hasProject ? defaults.get().value : null;
       const claim = await creation.reserve(a.request_id, {
         agentId,
         payloadHash: hash,
         watchIntent: actor === 'dots' && a.thread_watch?.enabled !== false ? 'pending' : 'disabled',
+        ...(wantedLabel ? { workspaceLabel: { state: 'not_attempted', ...wantedLabel } } : {}),
         ...(resolved
           ? {
               profile: resolved.profileSummary,
@@ -441,6 +449,12 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
         if (r.payloadHash !== hash) fail('request_id_conflict');
         return creationReceipt(r);
       }
+      const canLabel = wantedLabel !== null && labelsSupported(c);
+      const features = c.raw?.getLastServerInfoMessage()?.features;
+      const proveNew = canLabel && project?.projectKind === 'git' && features?.creationLifecycle === true && features?.entityMetadata === true;
+      const selectedWorkspaceId = proveNew ? 'wks_' + randomBytes(8).toString('hex') : null;
+      const origin = proveNew ? randomUUID() : null;
+      let proven = false;
       try {
         let workspaceId;
         if (hasWorkspace) {
@@ -459,6 +473,7 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
               : { kind: 'directory', path: project.projectRootPath, projectId: a.project_id };
           const w = await c.workspaces.create({
             source,
+            ...(proveNew ? { workspaceId: selectedWorkspaceId, metadata: { 'a1.creation_origin': origin } } : {}),
             ...(a.title !== undefined ? { title: a.title } : {}),
             background: a.background ?? false,
             idempotencyKey: scope + '/' + a.request_id,
@@ -470,6 +485,8 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
             },
           });
           workspaceId = w.id;
+          const descriptor = w.current?.();
+          proven = Boolean(proveNew && w.id === selectedWorkspaceId && descriptor?.workspaceKind === 'worktree' && descriptor?.metadata?.['a1.creation_origin'] === origin);
         }
         const agent = await checkAgent(agentId);
         if (workspaceId !== agent.workspaceId) fail();
@@ -479,10 +496,20 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
         await creation.update(a.request_id, {
           workspaceId,
           state: 'created',
+          // Saved together with the checkpoint: a retry reports this and never labels again.
+          ...(wantedLabel ? { workspaceLabel: { state: 'pending', ...wantedLabel } } : {}),
           ...(updatedValidation ? { validation: updatedValidation } : {}),
         });
       } catch {
         return creationReceipt(await creation.update(a.request_id, { state: 'unknown' }));
+      }
+      if (wantedLabel) {
+        const { workspaceId } = creation.get(a.request_id);
+        let outcome;
+        if (!canLabel) outcome = { state: 'unsupported', ...wantedLabel };
+        else if (!proven) outcome = { state: 'skipped', ...wantedLabel };
+        else outcome = await assignLabel(c, workspaceId, wantedLabel, daemon.config.readTimeoutMs);
+        await creation.update(a.request_id, { workspaceLabel: outcome });
       }
       return dispatchCreated(a, creation.get(a.request_id));
     }
@@ -503,13 +530,34 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
       };
     }
     if (method === 'list_workspaces') {
-      const ws = await c.workspaces.list({
-        includeBackground: a.include_background ?? true,
-        ...(a.project_id ? { filter: { projectId: a.project_id } } : {}),
-        page: { limit: a.limit ?? 200 },
-      });
+      const supported = labelsSupported(c);
       const includeArchived = a.include_archived === true;
-      const entries = (ws.entries ?? []).filter((w) => includeArchived || !w.archivedAt);
+      const visible = (w) => includeArchived || !w.archivedAt;
+      const includeBackground = a.include_background ?? true;
+      let entries;
+      let truncated;
+      if (a.label === undefined) {
+        const ws = await c.workspaces.list({
+          includeBackground,
+          ...(a.project_id ? { filter: { projectId: a.project_id } } : {}),
+          page: { limit: a.limit ?? 200 },
+        });
+        entries = (ws.entries ?? []).filter(visible);
+        truncated = !!ws.pageInfo?.hasMore;
+      } else {
+        // An empty list would read as "no such workspaces", so say that the host cannot tell.
+        if (!supported) fail('unsupported', 'daemon does not support workspace labels');
+        const scan = await scanWorkspaces(c, {
+          projectId: a.project_id,
+          includeBackground,
+          timeoutMs: daemon.config.readTimeoutMs,
+        });
+        const key = labelKey(a.label);
+        const matches = scan.entries.filter((w) => visible(w) && (w.labels ?? []).some((l) => labelKey(l) === key));
+        const limit = a.limit ?? 200;
+        entries = matches.slice(0, limit);
+        truncated = scan.truncated || matches.length > limit;
+      }
       return {
         workspaces: entries.map((w) => ({
           id: w.id,
@@ -519,8 +567,9 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
           status: w.status ?? null,
           background: Boolean(w.background),
           archived_at: w.archivedAt ?? null,
+          labels: supported ? (w.labels ?? []) : null,
         })),
-        truncated: !!ws.pageInfo?.hasMore,
+        truncated,
       };
     }
     if (method === 'list_models') return { models: await models(c, a.provider) };
@@ -738,6 +787,9 @@ function receipt(r) {
     state: r.state,
     ...(r.state === 'unknown'
       ? { warning: 'Check this exact agent and delivery. Do not retry with a new ID.' }
+      : {}),
+    ...(r.workspaceLabel
+      ? { workspace_label: { ...r.workspaceLabel, state: r.workspaceLabel.state === 'pending' ? 'unknown' : r.workspaceLabel.state } }
       : {}),
     ...(r.profile ? { profile: r.profile } : {}),
     ...(r.effectiveConfig ? { effective_config: r.effectiveConfig } : {}),

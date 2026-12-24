@@ -97,3 +97,11 @@ TLS 리버스 프록시, 서비스 등록(`systemd` / `LaunchAgent`), 기존 수
 ## 라이선스
 
 [MIT](LICENSE). 서드파티 의존성은 각자의 라이선스를 따른다.
+
+### 워크스페이스 레이블
+
+데몬이 workspace labels, creation lifecycle, entity metadata를 지원하면 `create_task`는 새 worktree 워크스페이스에 인증된 actor의 기본 레이블을 부착한다. 예약한 워크스페이스 ID와 생성별 metadata 표식이 일치하는 경우에만 적용하며, 기존 워크스페이스·directory·확인 불가 결과는 건너뛴다. `workspace_label`은 전달 상태와 별도로 `applied`, `failed`, `unknown`, `skipped`, `unsupported`를 보고한다. 같은 이름이 catalog에 이미 있으면 기존 색을 보존하고 색 충돌을 결과에 표시한다. 레이블은 표시용이며 권한을 부여하지 않는다.
+
+`list_workspaces`는 레이블을 표시하며 선택적인 `label`은 공백을 정규화하고 대소문자를 구분하지 않는 정확한 이름 필터다. 제한된 전체 스캔이 미완료이면 `truncated`를 표시하고, 데몬이 지원하지 않으면 레이블은 `null`이다.
+
+`get_workspace_label_default`는 인증된 actor와 선택한 target의 향후 기본값을 읽는다. `set_workspace_label_default`에는 `name`, 지원되는 `color`, 고유한 `request_id`, 조회에서 받은 `expected_revision`이 필요하다. 오래된 revision은 거절하며 결과가 불확실하면 같은 입력과 request ID로 재시도한다. 기본값은 원격 worker를 포함하여 actor·target별로 저장되고 재시작 후 유지되며 이후 생성에만 적용된다. `gateway.json`의 `workspaceLabels`에 `dots`와 `claude`의 초기값을 지정할 수 있고 저장된 변경이 우선한다. 중단으로 `.lock` 디렉터리가 남으면 쓰기가 차단되며, 운영자가 쓰기 프로세스가 없음을 확인한 뒤 해당 target의 잠금을 제거해야 한다. 두 actor family는 인증된 연동을 나타내며 같은 family의 개별 비서를 구별하지 않는다.

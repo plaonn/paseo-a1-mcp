@@ -107,7 +107,7 @@ for (const [actor, redirect_uri] of [
       assert.deepEqual(Object.keys(threadEvt.payloadSchema.properties).sort(), ['agentId', 'category', 'status', 'turnId']);
     }
     const listedTools = (await rpc('tools/list')).result.tools;
-    assert.equal(listedTools.length, actor === 'dots' ? 29 : 27);
+    assert.equal(listedTools.length, actor === 'dots' ? 31 : 29);
     assert.equal(Boolean(listedTools.find((x) => x.name === 'watch_thread')), actor === 'dots');
     assert.equal(Boolean(listedTools.find((x) => x.name === 'unwatch_thread')), actor === 'dots');
     const listProfilesDef = listedTools.find((x) => x.name === 'list_profiles');
@@ -122,7 +122,7 @@ for (const [actor, redirect_uri] of [
     assert.match(createTaskDef.inputSchema.properties.background.description, /background \(BG\)/);
     // Write tools carry readOnlyHint: false so clients prompt unless always-allowed
     const expectedWriteTools = [
-      'create_task', 'send_followup', 'cancel_agent', 'archive_agent', 'kill_agent', 'respond_to_permission',
+      'set_workspace_label_default', 'create_task', 'send_followup', 'cancel_agent', 'archive_agent', 'kill_agent', 'respond_to_permission',
       'create_terminal', 'send_terminal_keys', 'kill_terminal', 'start_workspace_script', 'stop_workspace_script',
       ...(actor === 'dots' ? ['watch_thread', 'unwatch_thread'] : []),
     ];
