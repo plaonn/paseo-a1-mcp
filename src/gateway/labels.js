@@ -92,7 +92,7 @@ export async function assignLabel(c, workspaceId, wanted, timeoutMs) {
   }
 }
 
-// One file per authenticated actor and target. mkdir is an interprocess mutex;
+// One file per authenticated actor. mkdir is an interprocess mutex;
 // a leftover lock fails closed, never stolen from a possibly live owner.
 export class LabelDefaults {
   constructor(file, fallback) {
@@ -136,8 +136,10 @@ export class LabelDefaults {
       const fd = openSync(tmp, 'wx', 0o600);
       try { writeFileSync(fd, JSON.stringify(data)); fsyncSync(fd); } finally { closeSync(fd); }
       renameSync(tmp, this.file); tmp = null;
-      const directory = openSync(dirname(this.file), 'r');
-      try { fsyncSync(directory); } finally { closeSync(directory); }
+      if (process.platform !== 'win32') {
+        const directory = openSync(dirname(this.file), 'r');
+        try { fsyncSync(directory); } finally { closeSync(directory); }
+      }
       return { ...result, replayed: false };
     } finally {
       if (tmp) { try { unlinkSync(tmp); } catch {} }

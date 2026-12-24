@@ -21,8 +21,8 @@ const port = (v, fallback) => {
 //       "servername": "worker.a1.internal"                  // DNS SAN of the worker certificate
 //     }
 //   }
-// Either role may add "workspaceLabels" (see labels.js): the name and color that
-// mark workspaces created for each actor on the daemons this process reaches.
+// The gateway may add "workspaceLabels" (see labels.js) as initial actor defaults.
+// Workers use snapshots from the gateway and do not choose their own defaults.
 export function loadSettings(raw, role) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('Invalid gateway.json');
   const out = {};

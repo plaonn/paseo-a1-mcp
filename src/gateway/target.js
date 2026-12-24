@@ -16,7 +16,7 @@ import {
   summarizeObservedAgent,
   validateProfileInputs,
 } from './profiles.js';
-import { assignLabel, DEFAULT_LABELS, labelKey, labelsSupported, scanWorkspaces, LabelDefaults } from './labels.js';
+import { assignLabel, labelKey, labelsSupported, scanWorkspaces } from './labels.js';
 
 // Target registry, filled once at startup from the operator's configuration.
 // `ports` holds daemons this process reaches on loopback; `remotes` holds
@@ -86,9 +86,8 @@ async function models(c, provider) {
     fail('unknown_provider');
   return (await c.providers.listModels(provider)).models.map((m) => provider + '/' + m.id);
 }
-export function targetService({ name, server, dir, actor, hostCacheBinary, workspaceLabel }, daemon, deps = {}) {
+export function targetService({ name, server, dir, actor, hostCacheBinary }, daemon, deps = {}) {
   if (!actors.includes(actor)) throw Error('untrusted actor');
-  const defaults = new LabelDefaults(join(dir, actor, name, 'workspace-label-default.json'), workspaceLabel ?? DEFAULT_LABELS[actor]);
   const base = join(dir, actor, name);
   const scope = actor + '/' + name;
   const allowAgents = new Set();
@@ -269,8 +268,8 @@ export function targetService({ name, server, dir, actor, hostCacheBinary, works
   }
   // A watch and a write must not race to bind the same request to different turns.
   const inflight = new Map();
-  async function run(method, a) {
-    if (!['send_followup', 'watch_turn', 'create_task'].includes(method)) return execute(method, a);
+  async function run(method, a, labelContext) {
+    if (!['send_followup', 'watch_turn', 'create_task'].includes(method)) return execute(method, a, labelContext);
     const key = a.request_id;
     const hash = digest(JSON.stringify([method, canonicalizeJson(a)]));
     const held = inflight.get(key);
@@ -278,7 +277,7 @@ export function targetService({ name, server, dir, actor, hostCacheBinary, works
       if (held.hash !== hash) fail('request_id_conflict');
       return held.promise;
     }
-    const promise = execute(method, a);
+    const promise = execute(method, a, labelContext);
     inflight.set(key, { hash, promise });
     try {
       return await promise;
@@ -327,7 +326,7 @@ export function targetService({ name, server, dir, actor, hostCacheBinary, works
     return creationReceipt(record);
   }
 
-  async function execute(method, a) {
+  async function execute(method, a, labelContext) {
     if (method === 'subscribe' || method === 'unsubscribe') {
       const topic = subscriptions.find((t) => t.definition.name === a.name);
       if (!topic || actor !== 'dots') fail();
@@ -339,8 +338,6 @@ export function targetService({ name, server, dir, actor, hostCacheBinary, works
       // so users can still unwatch threads whose agent was deleted or whose daemon is unreachable.
       return threadWatch.unwatchThread(a);
     }
-    if (method === 'get_workspace_label_default') return { ...defaults.get(), scope: 'actor_target' };
-    if (method === 'set_workspace_label_default') return { ...defaults.set(a), scope: 'actor_target' };
     if (method === 'create_task') {
       const hasProject = Boolean(a.project_id);
       const hasWorkspace = Boolean(a.workspace_id);
@@ -433,14 +430,15 @@ export function targetService({ name, server, dir, actor, hostCacheBinary, works
       let wantedLabel = null;
       let labelUnavailable = false;
       if (hasProject) {
-        try { wantedLabel = defaults.get().value; } catch { labelUnavailable = true; }
+        if (labelContext?.version === 1 && labelContext.actor === actor && labelContext.state === 'ready') wantedLabel = labelContext.value;
+        else labelUnavailable = true;
       }
       const claim = await creation.reserve(a.request_id, {
         agentId,
         payloadHash: hash,
         watchIntent: actor === 'dots' && a.thread_watch?.enabled !== false ? 'pending' : 'disabled',
         ...(wantedLabel ? { workspaceLabel: { state: 'not_attempted', ...wantedLabel } }
-          : labelUnavailable ? { workspaceLabel: { state: 'skipped', reason: 'default_unavailable' } } : {}),
+          : labelUnavailable ? { workspaceLabel: { state: 'skipped', reason: labelContext?.reason ?? 'unsupported_protocol' } } : {}),
         ...(resolved
           ? {
               profile: resolved.profileSummary,
