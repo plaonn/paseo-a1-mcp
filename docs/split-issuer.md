@@ -30,12 +30,16 @@ ChatGPT / Claude ──OAuth──▶ issuer (public HTTPS: authorize, token, re
 It creates `state/` there (`signing-key.pem`, `clients.json`, `refresh.json`, all mode `0600`). Put the issuer behind
 HTTPS; see [`a1-issuer.caddy.example`](../deploy/issuer/a1-issuer.caddy.example) and
 [`a1-issuer.service.example`](../deploy/issuer/a1-issuer.service.example). Dynamic client registration accepts exact
-canonical `https://` callbacks and explicit-port RFC 8252 loopback callbacks (`http://127.0.0.1:<port>/...`,
-`http://[::1]:<port>/...`, `http://localhost:<port>/...`), enforcing exact redirect URI matching without port
-wildcarding and without fetching or rendering remote client metadata URLs. Each approved authorization mints a durable
-`connection_id` and carries any owner-chosen connection label name/color strictly as display metadata (never permission);
-only verified OpenAI callbacks gain OpenAI webhook event capabilities. Existing `clients.json` and `refresh.json` entries
-continue working without migration, and corrupt state files fail closed.
+canonical `https://` callbacks (DNS or IPv4 host) and explicit-port RFC 8252 IPv4/localhost loopback callbacks
+(`http://127.0.0.1:<port>/...`, `http://localhost:<port>/...`), enforcing exact redirect URI matching without port
+wildcarding and without fetching or rendering remote client metadata URLs. Bracketed IPv6 literal hosts (including
+`http://[::1]:<port>/...`) are explicitly rejected because Chromium CSP Level 3 `form-action` does not accept IPv6
+literals without weakening CSP. Recognized ChatGPT/Claude callbacks stay stateless at `/register` (persisted on owner
+approval), while generic registrations are per-IP rate-limited, expire in 1 hour if unapproved, evict only oldest
+unapproved slots when full, and never trigger a 302 error redirect from `/authorize` before informed owner consent.
+Each approved authorization mints a durable `connection_id` and carries any owner-chosen connection label name/color
+strictly as display metadata (never permission); only verified OpenAI callbacks gain OpenAI webhook event capabilities.
+Existing `clients.json` and `refresh.json` entries continue working without migration, and corrupt state files fail closed.
 
 If `resources` has more than one entry, a client must name the one it wants with the `resource` parameter; a request
 without it fails with `invalid_target`.
@@ -99,5 +103,11 @@ Then add `https://a1.example.com/mcp` as a custom connector and approve it with 
 
 - Changing a resource URL invalidates tokens issued for the old one, so the connector must sign in again.
 - To stop all access at once, stop the gateway.
-- To end every session, stop the issuer, move `state/refresh.json` away, and start it again. Access tokens that were
-  already issued stay valid until they expire (15 minutes by default, `access_token_ttl_seconds`).
+- To end every session, stop the issuer, move `state/refresh.json` away, and start it again. Revoking a refresh token
+  (`/revoke`) atomically stops concurrent and subsequent refreshes for that connection (including grace-window
+  predecessors and rotated legacy chains), while already-issued stateless ES256 access tokens remain valid until they
+  expire (`access_token_ttl_seconds`, 15 minutes by default; lower down to 60 seconds for a tighter revocation window,
+  or stop the gateway for immediate cutoff).
+- **Safe rollback preconditions (downgrade to v0.6.0)**: v0.6.0 verifying gateways automatically reject `actor: "client"`
+  JWTs (`401`). Before rolling back the issuer to v0.6.0, stop the issuer and quarantine `state/refresh.json` and
+  `state/clients.json` if general-client entries were created so older code does not encounter unrecognized records.

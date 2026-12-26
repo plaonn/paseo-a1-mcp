@@ -12,7 +12,9 @@ import {
   UNAPPROVED_CLIENT_TTL_MS,
   actorForRedirectUri,
   appendRedirectParams,
+  clientIpFromReq,
   consentCspHeader,
+  createIpRateLimiter,
   digest,
   identify,
   isClientId,
@@ -21,6 +23,7 @@ import {
   isValidLabelNameClaim,
   newClientId,
   newConnectionId,
+  newTokenFamilyId,
   randomToken,
   renderConsentPage,
   sanitizeOwnerLabelInput,
@@ -60,6 +63,9 @@ const hasDuplicateParams = (params) => {
 
 const GATEWAY_SCOPES = ['paseo', 'a1:read', 'a1:write'];
 const GRANULAR_SCOPES = new Set(['a1:read', 'a1:write']);
+const isAccessKind = (k) => k === 'access' || k === 'scoped_access';
+const isRefreshKind = (k) => k === 'refresh' || k === 'scoped_refresh';
+const isTokenKind = (k) => isAccessKind(k) || isRefreshKind(k);
 
 function parseGatewayScopes(raw) {
   if (raw === undefined || raw === '') return null;
@@ -95,10 +101,12 @@ function loadStore(file) {
 }
 
 // Built-in OAuth 2.1 authorization server + resource server for direct gateway mode.
-// Supports generalized DCR (exact HTTPS + narrow RFC 8252 loopback with port),
-// explicit owner consent with per-connection display name/color, durable per-connection
-// IDs, PKCE S256, token refresh rotation with grace window, and RFC 7009 revocation.
-// Recognized callback families ('dots', 'claude') remain strictly verified by exact URI.
+// - Recognized callbacks ('dots', 'claude') remain stateless (deterministic client_id = digest(uri))
+//   so invalid /register spam or generic client registrations can never starve or rate-limit them.
+// - Generic clients register into a bounded pool with per-IP rate limiting; when full, only the
+//   oldest unapproved/ungranted entry is evicted (approved/granted clients are never evicted).
+// - Scoped-narrow and generic client tokens are tagged `scoped_access` / `scoped_refresh` so an
+//   accidental rollback to v0.6.0 fails closed instead of silently escalating read-only tokens to write.
 export function oauth(
   origin,
   passwordHash,
@@ -107,7 +115,7 @@ export function oauth(
     now = Date.now,
     refreshGraceMs = 60_000,
     targets = () => [],
-    registerRateLimit = { windowMs: 3600_000, max: 60 },
+    registerRateLimit = { windowMs: 3600_000, max: 20 },
   } = {}
 ) {
   if (!valid(passwordHash) || !/^https:\/\/[a-z0-9.-]+$/.test(origin))
@@ -116,6 +124,7 @@ export function oauth(
   const tickets = new Map(),
     grants = new Map();
   const data = loadStore(file);
+  const ipLimiter = registerRateLimit ? createIpRateLimiter(registerRateLimit) : null;
 
   const prune = (t = now()) => {
     for (const k of Object.keys(data)) {
@@ -140,6 +149,30 @@ export function oauth(
     for (const k of Object.keys(data)) if (predicate(data[k])) n++;
     return n;
   };
+  const hasActiveTokens = (clientId, t = now()) => {
+    for (const k of Object.keys(data)) {
+      const rec = data[k];
+      if (isTokenKind(rec?.kind) && rec.client_id === clientId && rec.until > t) return true;
+    }
+    return false;
+  };
+  const evictOldestUnapprovedClient = (t = now()) => {
+    let oldestKey = null;
+    let oldestCreated = Infinity;
+    for (const k of Object.keys(data)) {
+      const rec = data[k];
+      if (rec?.kind !== 'client') continue;
+      if (rec.approved === true || hasActiveTokens(rec.client_id, t)) continue;
+      const created = typeof rec.created_at === 'number' ? rec.created_at : 0;
+      if (created < oldestCreated) {
+        oldestCreated = created;
+        oldestKey = k;
+      }
+    }
+    if (!oldestKey) return false;
+    delete data[oldestKey];
+    return true;
+  };
   const getClient = (clientId) => {
     if (!isClientId(clientId)) return null;
     const key = 'client:' + clientId;
@@ -150,7 +183,6 @@ export function oauth(
   };
 
   let failures = [];
-  let registrations = [];
 
   return async (req, res) => {
     const url = new URL(req.url, origin);
@@ -169,7 +201,7 @@ export function oauth(
       const key = bearer ? digest(bearer[1]) : null;
       const token = key && Object.hasOwn(data, key) ? data[key] : null;
       if (
-        token?.kind === 'access' &&
+        isAccessKind(token?.kind) &&
         token.until > now() &&
         isValidCallerIdentity({ actor: token.actor, connectionId: token.connection_id }) &&
         (token.connection_name === undefined || isValidLabelNameClaim(token.connection_name)) &&
@@ -234,10 +266,10 @@ export function oauth(
         // Strict exact string match against registered redirect_uris (never redirects on mismatch).
         if (!client.redirect_uris.includes(p.redirect_uri)) return deny();
       } else {
-        // Legacy compatibility: existing pre-registered ChatGPT/Claude connectors using digest(uri).
-        const legacyActor = identify(p.redirect_uri);
-        if (!legacyActor || p.client_id !== digest(p.redirect_uri)) return deny();
-        client = { client_id: p.client_id, redirect_uris: [p.redirect_uri], actor: legacyActor, legacy: true };
+        // Recognized provider callbacks (ChatGPT/Claude) use stateless deterministic client_id = digest(uri).
+        const recognizedActor = identify(p.redirect_uri);
+        if (!recognizedActor || p.client_id !== digest(p.redirect_uri)) return deny();
+        client = { client_id: p.client_id, redirect_uris: [p.redirect_uri], actor: recognizedActor, stateless: true };
       }
 
       const state = validateState(p.state);
@@ -305,13 +337,6 @@ export function oauth(
 
     if (url.pathname === '/register') {
       const t = now();
-      if (registerRateLimit) {
-        registrations = registrations.filter((ts) => ts > t - registerRateLimit.windowMs);
-        if (registrations.length >= registerRateLimit.max) {
-          return json(429, { error: 'too_many_requests' });
-        }
-        registrations.push(t);
-      }
       let meta;
       try {
         meta = JSON.parse(await body(req, 16384));
@@ -320,9 +345,31 @@ export function oauth(
       }
       const checked = validateRegistrationMetadata(meta);
       if (!checked.ok) return deny('invalid_client_metadata');
+
+      // Recognized provider callbacks stay stateless and deterministic: invalid spam
+      // and generic DCR capacity limits can never block ChatGPT or Claude registration.
+      if (checked.value.actor !== 'client') {
+        if (checked.value.redirect_uris.length !== 1) return deny('invalid_client_metadata');
+        const uri = checked.value.redirect_uris[0];
+        return json(201, {
+          client_id: digest(uri),
+          redirect_uris: [uri],
+          token_endpoint_auth_method: 'none',
+          grant_types: checked.value.grant_types,
+          response_types: checked.value.response_types,
+          scope: GATEWAY_SCOPES.join(' '),
+        });
+      }
+
+      if (ipLimiter && !ipLimiter.allow(clientIpFromReq(req), t)) {
+        return json(429, { error: 'too_many_requests' });
+      }
+
       prune(t);
       if (countKind((v) => v?.kind === 'client') >= MAX_CLIENTS) {
-        return json(503, { error: 'temporarily_unavailable' });
+        if (!evictOldestUnapprovedClient(t)) {
+          return json(503, { error: 'temporarily_unavailable' });
+        }
       }
       const client_id = newClientId();
       const issuedAt = Math.floor(t / 1000);
@@ -332,7 +379,8 @@ export function oauth(
         client_id_issued_at: issuedAt,
         redirect_uris: checked.value.redirect_uris,
         ...(checked.value.client_name ? { client_name: checked.value.client_name } : {}),
-        actor: checked.value.actor,
+        actor: 'client',
+        approved: false,
         token_endpoint_auth_method: 'none',
         grant_types: checked.value.grant_types,
         response_types: checked.value.response_types,
@@ -405,6 +453,7 @@ export function oauth(
       const connection_id = newConnectionId();
       const clientKey = 'client:' + info.client_id;
       if (Object.hasOwn(data, clientKey) && data[clientKey]?.kind === 'client') {
+        data[clientKey].approved = true;
         data[clientKey].until = now() + APPROVED_CLIENT_TTL_MS;
         save();
       }
@@ -438,16 +487,18 @@ export function oauth(
       const key = digest(p.token);
       if (Object.hasOwn(data, key)) {
         const rec = data[key];
-        if ((rec?.kind === 'access' || rec?.kind === 'refresh') && rec.client_id === p.client_id) {
+        if (isTokenKind(rec?.kind) && rec.client_id === p.client_id) {
           delete data[key];
-          // Revoking a connection's refresh token invalidates active tokens for that same connection only.
-          if (rec.kind === 'refresh' && rec.connection_id) {
+          // Revoke all tokens belonging to this connection or rotated legacy token family (same client only).
+          const chainField = rec.connection_id ? 'connection_id' : rec.token_family ? 'token_family' : null;
+          const chainValue = chainField ? rec[chainField] : null;
+          if (chainField && chainValue && (isRefreshKind(rec.kind) || rec.token_family)) {
             for (const otherKey of Object.keys(data)) {
               const other = data[otherKey];
               if (
-                (other?.kind === 'access' || other?.kind === 'refresh') &&
+                isTokenKind(other?.kind) &&
                 other.client_id === p.client_id &&
-                other.connection_id === rec.connection_id
+                other[chainField] === chainValue
               ) {
                 delete data[otherKey];
               }
@@ -465,6 +516,7 @@ export function oauth(
     if (requestedScopes === false) return deny('invalid_scope');
 
     let grant;
+    let isRefreshGrant = false;
     if (p.grant_type === 'authorization_code') {
       grant = typeof p.code === 'string' ? grants.get(p.code) : undefined;
       if (
@@ -477,7 +529,8 @@ export function oauth(
     } else if (p.grant_type === 'refresh_token' && valid(p.refresh_token)) {
       const key = digest(p.refresh_token);
       grant = Object.hasOwn(data, key) ? data[key] : undefined;
-      if (grant?.kind !== 'refresh') return deny('invalid_grant');
+      if (!isRefreshKind(grant?.kind)) return deny('invalid_grant');
+      isRefreshGrant = true;
     } else return deny();
 
     const t = now();
@@ -488,12 +541,18 @@ export function oauth(
     if (!scopeAllows(grantedScopes, scopes)) return deny('invalid_scope');
 
     prune(t);
-    if (countKind((v) => v?.kind === 'access' || v?.kind === 'refresh') >= MAX_TOKENS) {
+    if (countKind((v) => isTokenKind(v?.kind)) >= MAX_TOKENS) {
       return json(503, { error: 'temporarily_unavailable' });
     }
 
-    if (grant.kind === 'refresh') {
+    let token_family = grant.token_family;
+    if (isRefreshGrant) {
       const oldKey = digest(p.refresh_token);
+      // Link legacy rotated refresh chains so revoking either predecessor or successor revokes both.
+      if (!grant.connection_id && !token_family) {
+        token_family = newTokenFamilyId();
+        data[oldKey].token_family = token_family;
+      }
       if (refreshGraceMs > 0) data[oldKey].until = Math.min(data[oldKey].until, t + refreshGraceMs);
       else delete data[oldKey];
     } else {
@@ -502,21 +561,35 @@ export function oauth(
 
     const clientKey = 'client:' + grant.client_id;
     if (Object.hasOwn(data, clientKey) && data[clientKey]?.kind === 'client') {
+      data[clientKey].approved = true;
       data[clientKey].until = t + APPROVED_CLIENT_TTL_MS;
     }
 
     const access_token = randomToken(),
       refresh_token = randomToken();
+    const isLegacyFullScope =
+      (grant.actor === 'dots' || grant.actor === 'claude') &&
+      scopes.length === 1 &&
+      scopes[0] === 'paseo';
     const base = {
       actor: grant.actor,
       client_id: grant.client_id,
       scopes,
       ...(grant.connection_id ? { connection_id: grant.connection_id } : {}),
+      ...(!grant.connection_id && token_family ? { token_family } : {}),
       ...(grant.connection_name ? { connection_name: grant.connection_name } : {}),
       ...(grant.connection_color ? { connection_color: grant.connection_color } : {}),
     };
-    data[digest(access_token)] = { ...base, kind: 'access', until: t + 3600000 };
-    data[digest(refresh_token)] = { ...base, kind: 'refresh', until: t + 30 * 86400000 };
+    data[digest(access_token)] = {
+      ...base,
+      kind: isLegacyFullScope ? 'access' : 'scoped_access',
+      until: t + 3600000,
+    };
+    data[digest(refresh_token)] = {
+      ...base,
+      kind: isLegacyFullScope ? 'refresh' : 'scoped_refresh',
+      until: t + 30 * 86400000,
+    };
     save();
     return json(200, {
       access_token,

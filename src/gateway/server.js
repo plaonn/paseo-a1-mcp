@@ -457,7 +457,7 @@ const labelContextSchema = z
     }
   });
 
-export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker, workerTarget }) {
+export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker: rawWorker, workerTarget }) {
   const defaults = Object.fromEntries(
     actors.map((actor) => [
       actor,
@@ -465,6 +465,30 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker,
     ])
   );
   const isRejectedMethod = (e) => e?.workerStatus === 400;
+
+  // Single sanitized worker transport wrapper: every remote call (including tools added by
+  // sibling PRs that invoke `worker(msg)`) automatically strips gateway-only label metadata
+  // and legacy-actor connectionId, and fails closed on old workers for general `client` callers.
+  const worker = rawWorker
+    ? async (msg) => {
+        const payload = {
+          actor: msg.actor,
+          ...(msg.actor === 'client' ? { connectionId: msg.connectionId } : {}),
+          target: msg.target,
+          method: msg.method,
+          args: msg.args,
+          ...(msg.labelContext !== undefined ? { labelContext: msg.labelContext } : {}),
+        };
+        try {
+          return await rawWorker(payload);
+        } catch (e) {
+          if (msg.actor === 'client' && isRejectedMethod(e)) {
+            throw new ToolError('unsupported', 'Worker does not support general OAuth clients; update the worker');
+          }
+          throw e;
+        }
+      }
+    : null;
 
   // Resolves the LabelDefaults store for this caller:
   // - Legacy callers without connectionId use actor-scoped state/<actor>/workspace-label-default.json.
@@ -498,28 +522,6 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker,
     };
   }
 
-  function workerPayload(msg, extra = {}) {
-    return {
-      actor: msg.actor,
-      ...(msg.actor === 'client' ? { connectionId: msg.connectionId } : {}),
-      target: msg.target,
-      method: msg.method,
-      args: msg.args,
-      ...extra,
-    };
-  }
-
-  async function callWorker(msg, extra) {
-    try {
-      return await worker(workerPayload(msg, extra));
-    } catch (e) {
-      if (msg.actor === 'client' && isRejectedMethod(e)) {
-        throw new ToolError('unsupported', 'Worker does not support general OAuth clients; update the worker');
-      }
-      throw e;
-    }
-  }
-
   async function remoteLabelProtocol(msg) {
     const probe = (method) =>
       worker({
@@ -534,9 +536,6 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker,
       capability = await probe('workspace_label_protocol');
     } catch (e) {
       if (!isRejectedMethod(e)) throw e;
-      if (msg.actor === 'client') {
-        throw new ToolError('unsupported', 'Worker does not support general OAuth clients; update the worker');
-      }
       // Verified pre-label official worker (A1 0.5.0) rejects both methods with HTTP 400.
       // An incompatible intermediate worker with its own per-target defaults responds to get_workspace_label_default.
       try {
@@ -569,7 +568,7 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker,
       if (!remote) return local(msg);
       if (msg.method === 'list_workspaces') {
         if (msg.args?.label !== undefined) {
-          try { return await callWorker(msg); }
+          try { return await worker(msg); }
           catch (e) {
             if (e instanceof ToolError && e.code === 'invalid_argument') {
               const proto = await remoteLabelProtocol(msg);
@@ -578,16 +577,16 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker,
             throw e;
           }
         }
-        const res = await callWorker(msg);
+        const res = await worker(msg);
         if (Array.isArray(res?.workspaces)) {
           return { ...res, workspaces: res.workspaces.map((w) => (Object.hasOwn(w, 'labels') ? w : { ...w, labels: null })) };
         }
         return res;
       }
-      return callWorker(msg);
+      return worker(msg);
     }
     const isNewWorkspace = Boolean(msg.args?.project_id) && !msg.args?.workspace_id;
-    if (!isNewWorkspace) return remote ? callWorker(msg) : local(msg);
+    if (!isNewWorkspace) return remote ? worker(msg) : local(msg);
     let labelContext;
     try {
       const { store } = labelStoreFor(msg);
@@ -609,9 +608,9 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker,
     }
     if (!remote) return local({ ...msg, labelContext });
     const proto = await remoteLabelProtocol(msg);
-    if (proto === 'v1') return callWorker(msg, { labelContext });
+    if (proto === 'v1') return worker({ ...msg, labelContext });
     if (proto === 'incompatible') throw new ToolError('unsupported', 'Worker uses an incompatible workspace label protocol; update the worker');
-    const out = await callWorker(msg);
+    const out = await worker(msg);
     if (out && typeof out === 'object') {
       return {
         ...out,

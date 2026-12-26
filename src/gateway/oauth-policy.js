@@ -18,13 +18,16 @@ export const MAX_LABEL_NAME_LENGTH = 64;
 
 export const TICKET_TTL_MS = 300_000;
 export const CODE_TTL_MS = 300_000;
-export const UNAPPROVED_CLIENT_TTL_MS = 24 * 60 * 60 * 1000;
+export const UNAPPROVED_CLIENT_TTL_MS = 60 * 60 * 1000;
 export const APPROVED_CLIENT_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 export const DEFAULT_CLIENT_LABEL = Object.freeze({ name: 'A1 · MCP', color: 'blue' });
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
-const UNSPECIFIED_HOSTS = new Set(['0.0.0.0', '[::]', '[::0]']);
+// Explicit IPv4/localhost loopback only. Bracketed IPv6 literals (including [::1])
+// are rejected because W3C CSP Level 3 `form-action` host-source grammar rejects
+// `[`/`]`/`:` in Chromium, causing a broken consent redirect without weakening CSP.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
+const UNSPECIFIED_HOSTS = new Set(['0.0.0.0']);
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const ALLOWED_GRANT_TYPES = new Set(['authorization_code', 'refresh_token']);
 const UNSAFE_URL_SCHEMES = new Set(['javascript:', 'data:', 'vbscript:']);
@@ -40,6 +43,7 @@ export const randomToken = () => randomBytes(32).toString('base64url');
 export const digest = (s) => createHash('sha256').update(s).digest('base64url');
 export const newConnectionId = () => 'conn_' + randomBytes(16).toString('hex');
 export const newClientId = () => 'cli_' + randomBytes(16).toString('hex');
+export const newTokenFamilyId = () => 'fam_' + randomBytes(16).toString('hex');
 
 export const isConnectionId = (v) => typeof v === 'string' && CONNECTION_ID_RE.test(v);
 export const isClientId = (v) => typeof v === 'string' && CLIENT_ID_RE.test(v);
@@ -76,11 +80,15 @@ export function actorForRedirectUri(uri) {
 
 /**
  * Exact absolute redirect URI policy:
- * - Default: exact canonical HTTPS URL (no userinfo, no fragment, no wildcard, no trailing dot).
- * - Narrow RFC 8252 §7.3 loopback native-client exception: http://127.0.0.1:<port>/...,
- *   http://[::1]:<port>/..., or http://localhost:<port>/... with an explicit port.
- * - Rejects non-loopback http://, arbitrary custom URI schemes, wildcards, backslashes,
- *   unnormalized paths (e.g. /../), and control/whitespace characters.
+ * - Default: exact canonical HTTPS URL with DNS or IPv4 host (no userinfo, no fragment,
+ *   no wildcard, no trailing dot).
+ * - Narrow RFC 8252 §7.3 loopback native-client exception: http://127.0.0.1:<port>/...
+ *   or http://localhost:<port>/... with an explicit port.
+ * - Explicitly rejects bracketed IPv6 literals (including http://[::1]:<port>/... and
+ *   https://[...]/...) because Chromium CSP Level 3 `form-action` rejects IPv6 host-source
+ *   syntax and blocks the consent POST -> 303 redirect unless CSP is weakened.
+ * - Rejects non-loopback http://, portless loopback, arbitrary custom URI schemes,
+ *   wildcards, backslashes, unnormalized paths (e.g. /../), and control/whitespace characters.
  */
 export function validateRedirectUri(raw) {
   if (
@@ -103,6 +111,7 @@ export function validateRedirectUri(raw) {
   if (u.username || u.password || u.hash) return null;
   if (u.href !== raw) return null;
   if (!u.hostname || u.hostname.endsWith('.') || UNSPECIFIED_HOSTS.has(u.hostname)) return null;
+  if (u.hostname.startsWith('[') || u.hostname.includes(':')) return null;
   if (u.hostname.includes('*') || u.pathname.includes('*')) return null;
 
   if (u.protocol === 'https:') {
@@ -162,7 +171,7 @@ export function validateRegistrationMetadata(raw) {
   for (const item of raw.redirect_uris) {
     const validUri = validateRedirectUri(item);
     if (!validUri || seen.has(validUri)) {
-      return { ok: false, error: 'redirect_uris must contain distinct exact https or loopback http:<port> URIs' };
+      return { ok: false, error: 'redirect_uris must contain distinct exact https or IPv4/localhost loopback http:<port> URIs' };
     }
     seen.add(validUri);
     redirect_uris.push(validUri);
@@ -234,6 +243,59 @@ export function validateRegistrationMetadata(raw) {
   };
 }
 
+export function clientIpFromReq(req) {
+  const remote = req.socket?.remoteAddress || 'unknown';
+  // Trust the last hop of X-Forwarded-For ONLY when the direct peer is loopback (local reverse proxy).
+  const isLoopbackPeer = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (isLoopbackPeer) {
+    if (typeof req.ip === 'string' && req.ip && req.ip !== remote) return req.ip;
+    const xff = req.headers?.['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      const last = parts.at(-1);
+      if (last && last.length <= 64 && !CONTROL_CHAR_RE.test(last)) return last;
+    }
+  }
+  return remote;
+}
+
+/**
+ * Bounded per-IP sliding-window rate limiter used ONLY for valid generic client registrations.
+ * Invalid requests and recognized provider callbacks never consume this bucket.
+ */
+export function createIpRateLimiter({ windowMs = 3600_000, max = 20, maxTrackedIps = 1024 } = {}) {
+  const buckets = new Map();
+  return {
+    allow(ip, t) {
+      const key = typeof ip === 'string' && ip ? ip : 'unknown';
+      const cutoff = t - windowMs;
+      let list = buckets.get(key);
+      if (list) {
+        list = list.filter((ts) => ts > cutoff);
+        if (list.length >= max) {
+          buckets.set(key, list);
+          return false;
+        }
+        buckets.delete(key);
+      } else {
+        list = [];
+      }
+      list.push(t);
+      if (buckets.size >= maxTrackedIps) {
+        for (const [k, v] of buckets) {
+          if (!v.some((ts) => ts > cutoff)) buckets.delete(k);
+        }
+        if (buckets.size >= maxTrackedIps) {
+          const oldest = buckets.keys().next().value;
+          buckets.delete(oldest);
+        }
+      }
+      buckets.set(key, list);
+      return true;
+    },
+  };
+}
+
 export function sanitizeOwnerLabelInput({ connection_name, connection_color } = {}) {
   let name;
   if (connection_name !== undefined && connection_name !== '') {
@@ -295,7 +357,8 @@ export function consentCspHeader(redirectUri) {
 /**
  * Renders the owner consent page. Static HTML only: no scripts, no images, no remote
  * logos or outbound links. Clearly separates verified callback identity from the
- * client's unverified claimed name, and lets the owner assign a per-connection label.
+ * client's unverified claimed name, describes exact granted capabilities (including
+ * terminal/script write risk), and lets the owner assign a per-connection label.
  */
 export function renderConsentPage({
   headingPrefix,
@@ -315,23 +378,58 @@ export function renderConsentPage({
         ? 'Claude'
         : 'External MCP client (unverified)';
   const defaultLabel = DEFAULT_LABELS[actor] ?? DEFAULT_CLIENT_LABEL;
-  const eventNote =
-    actor === 'dots'
-      ? 'Verified OpenAI callback: allowed MCP scopes plus OpenAI event webhooks.'
-      : 'Standard MCP access only: webhook event callbacks are not enabled for this client.';
-  const resourceHtml = resourceName
-    ? '<p>This lets the connector use <b>' +
+  const hasRead = scopes.includes('paseo') || scopes.includes('a1:read');
+  const hasWrite = scopes.includes('paseo') || scopes.includes('a1:write');
+  const hasEvents = actor === 'dots' && hasRead;
+
+  const eventNote = hasEvents
+    ? 'Verified OpenAI callback: allowed MCP scopes plus OpenAI event webhooks.'
+    : 'Standard MCP access only: webhook event callbacks are not enabled for this request.';
+
+  let resourceHtml;
+  if (resourceName) {
+    const scopeNotes = [];
+    if (scopes.includes('a1:read') && !scopes.includes('a1:write')) {
+      scopeNotes.push(
+        'Read-only A1 access: read projects, workspaces, conversations, terminal output, and usage. Write actions, agent control, and terminal execution are not granted.'
+      );
+    }
+    if (scopes.includes('a1:write')) {
+      scopeNotes.push(
+        'Warning: a1:write grants write and execution control on this resource, including starting and controlling agents, answering permission requests, creating terminals and sending terminal keystrokes, and starting/stopping workspace scripts.'
+      );
+    }
+    resourceHtml =
+      '<p>This lets the connector use <b>' +
       escapeHtml(resourceName) +
       '</b> (<code>' +
       escapeHtml(resourceUri) +
       '</code>) with these permissions: <code>' +
       escapeHtml(scopes.join(' ')) +
-      '</code>. The access works only for that resource and expires quickly.</p>'
-    : '<p>This lets the connector use the Paseo daemons behind this gateway (' +
+      '</code>. The access works only for that resource and expires quickly.</p>' +
+      (scopeNotes.length ? '<p>' + escapeHtml(scopeNotes.join(' ')) + '</p>' : '');
+  } else {
+    const allowed = [];
+    if (hasRead) allowed.push('read projects, workspaces, conversations, terminal output and usage');
+    if (hasWrite)
+      allowed.push(
+        'start tasks and control agents, answer permission requests, open terminals and send terminal keystrokes, and start/stop workspace scripts'
+      );
+    if (hasEvents) allowed.push('subscribe to OpenAI event webhooks');
+    const restrictions = [];
+    if (!hasWrite) restrictions.push('Write actions (tasks, agent control, permissions, terminals, scripts) are not granted.');
+    if (!hasEvents) restrictions.push('Event webhooks are not enabled.');
+    resourceHtml =
+      '<p>This lets the connector use the Paseo daemons behind this gateway (' +
       escapeHtml((targets ?? []).join(', ')) +
-      '): read projects, workspaces, conversations and usage; start tasks, terminals and scripts; answer permission requests; control agents; and subscribe to events. Requested scopes: <code>' +
+      '): ' +
+      escapeHtml(allowed.join('; ')) +
+      '. Requested scopes: <code>' +
       escapeHtml(scopes.join(' ')) +
-      '</code>.</p>';
+      '</code>.' +
+      (restrictions.length ? ' ' + escapeHtml(restrictions.join(' ')) : '') +
+      '</p>';
+  }
 
   const colorOptions =
     '<option value="">Default (' +

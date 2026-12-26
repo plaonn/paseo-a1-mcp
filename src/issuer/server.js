@@ -5,11 +5,9 @@ import { join, resolve } from 'node:path';
 import { SignJWT, calculateJwkThumbprint, exportJWK, exportPKCS8, generateKeyPair } from 'jose';
 import { authorizationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/authorize.js';
 import { tokenHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/token.js';
-import { clientRegistrationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/register.js';
 import { revocationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/revoke.js';
 import { metadataHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/metadata.js';
 import {
-  InvalidClientMetadataError,
   InvalidGrantError,
   InvalidRequestError,
   InvalidScopeError,
@@ -27,10 +25,14 @@ import {
   UNAPPROVED_CLIENT_TTL_MS,
   actorForRedirectUri,
   appendRedirectParams,
+  clientIpFromReq,
   consentCspHeader,
+  createIpRateLimiter,
   digest,
+  identify,
   newClientId,
   newConnectionId,
+  newTokenFamilyId,
   randomToken,
   renderConsentPage,
   sanitizeOwnerLabelInput,
@@ -48,12 +50,18 @@ import {
 // (RFC 9068 shape, ES256) whose `aud` is exactly the RFC 8707 `resource` the
 // owner approved, so a token for one resource server is useless at another.
 //
-// Generalized DCR allows undefined MCP clients to register exact HTTPS or RFC 8252
-// loopback (<port>) callbacks. Every approved authorization mints a durable
-// connection_id and optional owner-specified label metadata, separate from verified
-// provider family capabilities.
+// Security invariants:
+// - Recognized callbacks ('dots', 'claude') keep deterministic client_id = digest(uri)
+//   in reserved capacity so invalid /register spam or generic client volume cannot block them.
+// - Generic clients are rate-limited per IP, bounded to MAX_CLIENTS, and evict only the
+//   oldest unapproved/ungranted registration (approved/granted clients are never evicted).
+// - Generic clients never receive a 302 error redirect from /authorize before informed
+//   owner consent (eliminating pre-consent open redirect via DCR).
+// - Refresh rotation records the successor synchronously before awaiting JWT signing and
+//   revalidates revocation after signing, eliminating the concurrent refresh/revoke race.
 
 const SCOPE_RE = /^[a-z0-9]+:[a-z0-9_-]+$/;
+const REVOCATION_TOMBSTONE_MS = 10 * 60 * 1000;
 const valid = (s) => typeof s === 'string' && HASH_RE.test(s);
 const safeEqual = (a, b) => {
   const x = Buffer.from(a),
@@ -127,6 +135,13 @@ async function loadSigningKey(dir) {
   return { privateKey, jwk: { ...publicJwk, kid, alg: 'ES256', use: 'sig' }, kid };
 }
 
+function isRecognizedStoredClient(c) {
+  return (
+    c?.recognized === true ||
+    (Array.isArray(c?.redirect_uris) && c.redirect_uris.length === 1 && Boolean(identify(c.redirect_uris[0])))
+  );
+}
+
 /**
  * @param {object} options
  * @param {string} options.dir        private state directory (signing key, clients, refresh tokens)
@@ -134,7 +149,14 @@ async function loadSigningKey(dir) {
  */
 export async function createIssuer(
   settingsRaw,
-  { dir, ownerHash, now = Date.now, refreshGraceMs = 60_000, rateLimit } = {}
+  {
+    dir,
+    ownerHash,
+    now = Date.now,
+    refreshGraceMs = 60_000,
+    rateLimit,
+    registerRateLimit,
+  } = {}
 ) {
   const settings = loadIssuerSettings(settingsRaw);
   if (!valid(ownerHash)) throw Error('invalid owner verifier');
@@ -147,7 +169,26 @@ export async function createIssuer(
   const refresh = loadJsonMap(refreshFile, 'refresh.json');
   const tickets = new Map(),
     codes = new Map();
+  // Short-lived in-memory revocation tombstones eliminate the async SignJWT.sign() race.
+  const revokedChains = new Map();
+  const revokedKeys = new Map();
+  // Ephemeral in-memory bridge for stateless recognized callbacks between /authorize and /approve.
+  const pendingRecognized = new Map();
+
+  const effectiveRegLimit =
+    registerRateLimit !== undefined
+      ? registerRateLimit
+      : rateLimit === false
+        ? false
+        : { windowMs: 3600_000, max: 20 };
+  const ipLimiter = effectiveRegLimit ? createIpRateLimiter(effectiveRegLimit) : null;
+
   const resourceFor = (uri) => settings.resources.find((r) => r.uri === uri);
+  const pruneTombstones = (t = now()) => {
+    const cutoff = t - REVOCATION_TOMBSTONE_MS;
+    for (const [k, ts] of revokedChains) if (ts <= cutoff) revokedChains.delete(k);
+    for (const [k, ts] of revokedKeys) if (ts <= cutoff) revokedKeys.delete(k);
+  };
   const keep = (map, value, ttlMs = TICKET_TTL_MS) => {
     const t = now();
     for (const [k, v] of map) if (v.until <= t) map.delete(k);
@@ -156,10 +197,43 @@ export async function createIssuer(
     map.set(id, { ...value, until: t + ttlMs });
     return id;
   };
+  const hasActiveRefresh = (clientId, t = now()) => {
+    for (const k of Object.keys(refresh)) {
+      const rec = refresh[k];
+      if (rec?.client_id === clientId && rec.until > t) return true;
+    }
+    return false;
+  };
   const pruneClients = (t = now()) => {
     for (const k of Object.keys(clients)) {
-      if (typeof clients[k]?.expires_at === 'number' && clients[k].expires_at <= t) delete clients[k];
+      const c = clients[k];
+      if (isRecognizedStoredClient(c)) continue;
+      if (typeof c?.expires_at === 'number' && c.expires_at <= t) delete clients[k];
     }
+  };
+  const countGenericClients = () => {
+    let n = 0;
+    for (const k of Object.keys(clients)) {
+      if (!isRecognizedStoredClient(clients[k])) n++;
+    }
+    return n;
+  };
+  const evictOldestUnapprovedGenericClient = (t = now()) => {
+    let oldestKey = null;
+    let oldestCreated = Infinity;
+    for (const k of Object.keys(clients)) {
+      const c = clients[k];
+      if (isRecognizedStoredClient(c)) continue;
+      if (c.approved === true || hasActiveRefresh(c.client_id, t)) continue;
+      const created = typeof c.created_at === 'number' ? c.created_at : 0;
+      if (created < oldestCreated) {
+        oldestCreated = created;
+        oldestKey = k;
+      }
+    }
+    if (!oldestKey) return false;
+    delete clients[oldestKey];
+    return true;
   };
   const saveClients = () => {
     pruneClients(now());
@@ -171,10 +245,18 @@ export async function createIssuer(
     writeJson(refreshFile, refresh);
   };
   const getLiveClient = (id) => {
-    if (typeof id !== 'string' || !Object.hasOwn(clients, id)) return undefined;
-    const c = clients[id];
-    if (typeof c?.expires_at === 'number' && c.expires_at <= now()) return undefined;
-    return c;
+    if (typeof id !== 'string') return undefined;
+    if (Object.hasOwn(clients, id)) {
+      const c = clients[id];
+      if (!isRecognizedStoredClient(c) && typeof c?.expires_at === 'number' && c.expires_at <= now()) {
+        return undefined;
+      }
+      return c;
+    }
+    const pending = pendingRecognized.get(id);
+    if (pending && pending.until > now()) return pending.client;
+    if (pending) pendingRecognized.delete(id);
+    return undefined;
   };
 
   // RFC 8707: bind the grant to exactly one configured resource server.
@@ -188,40 +270,83 @@ export async function createIssuer(
     return found;
   }
 
-  async function mint({ actor, client_id, resource, scopes, connection_id, connection_name, connection_color }) {
+  async function mint({
+    actor,
+    client_id,
+    resource,
+    scopes,
+    connection_id,
+    token_family,
+    connection_name,
+    connection_color,
+    sourceKey,
+  }) {
     const tMs = now();
+    pruneTombstones(tMs);
+    const chainKey = connection_id ?? token_family ?? null;
+    if ((chainKey && revokedChains.has(chainKey)) || (sourceKey && revokedKeys.has(sourceKey))) {
+      throw new InvalidGrantError('Invalid refresh token');
+    }
+
     for (const k of Object.keys(refresh)) if (refresh[k].until <= tMs) delete refresh[k];
     if (Object.keys(refresh).length >= MAX_TOKENS) throw new ServerError('busy');
 
-    const t = Math.floor(tMs / 1000);
-    const access_token = await new SignJWT({
-      scope: scopes.join(' '),
-      client_id,
-      actor,
-      ...(connection_id ? { connection_id } : {}),
-      ...(connection_name ? { connection_name } : {}),
-      ...(connection_color ? { connection_color } : {}),
-    })
-      .setProtectedHeader({ alg: 'ES256', typ: 'at+jwt', kid: key.kid })
-      .setIssuer(origin)
-      .setSubject('owner')
-      .setAudience(resource)
-      .setJti(randomToken())
-      .setIssuedAt(t)
-      .setExpirationTime(t + settings.accessTtl)
-      .sign(key.privateKey);
+    // Synchronously pre-register the new refresh token BEFORE awaiting SignJWT.sign()
+    // so a concurrent /revoke sees and removes it immediately.
     const refresh_token = randomToken();
-    refresh[digest(refresh_token)] = {
+    const newKey = digest(refresh_token);
+    refresh[newKey] = {
       actor,
       client_id,
       resource,
       scopes,
       ...(connection_id ? { connection_id } : {}),
+      ...(!connection_id && token_family ? { token_family } : {}),
       ...(connection_name ? { connection_name } : {}),
       ...(connection_color ? { connection_color } : {}),
       until: tMs + 30 * 86_400_000,
     };
     saveRefresh();
+
+    const t = Math.floor(tMs / 1000);
+    let access_token;
+    try {
+      access_token = await new SignJWT({
+        scope: scopes.join(' '),
+        client_id,
+        actor,
+        ...(connection_id ? { connection_id } : {}),
+        ...(connection_name ? { connection_name } : {}),
+        ...(connection_color ? { connection_color } : {}),
+      })
+        .setProtectedHeader({ alg: 'ES256', typ: 'at+jwt', kid: key.kid })
+        .setIssuer(origin)
+        .setSubject('owner')
+        .setAudience(resource)
+        .setJti(randomToken())
+        .setIssuedAt(t)
+        .setExpirationTime(t + settings.accessTtl)
+        .sign(key.privateKey);
+    } catch (err) {
+      delete refresh[newKey];
+      saveRefresh();
+      throw err;
+    }
+
+    // Revalidate after async signing: if /revoke ran while signing, abort and never return tokens.
+    if (
+      !Object.hasOwn(refresh, newKey) ||
+      refresh[newKey].until <= now() ||
+      (chainKey && revokedChains.has(chainKey)) ||
+      (sourceKey && revokedKeys.has(sourceKey))
+    ) {
+      if (Object.hasOwn(refresh, newKey)) {
+        delete refresh[newKey];
+        saveRefresh();
+      }
+      throw new InvalidGrantError('Refresh token was revoked');
+    }
+
     return {
       access_token,
       token_type: 'Bearer',
@@ -234,38 +359,6 @@ export async function createIssuer(
   const provider = {
     clientsStore: {
       getClient: (id) => getLiveClient(id),
-      registerClient(info) {
-        const checked = validateRegistrationMetadata(info);
-        if (!checked.ok) throw new InvalidClientMetadataError(checked.error);
-        const t = now();
-        pruneClients(t);
-        if (Object.keys(clients).length >= MAX_CLIENTS) throw new ServerError('busy');
-        const client_id = newClientId();
-        const client_id_issued_at = Math.floor(t / 1000);
-        const stored = {
-          redirect_uris: checked.value.redirect_uris,
-          ...(checked.value.client_name ? { client_name: checked.value.client_name } : {}),
-          token_endpoint_auth_method: 'none',
-          grant_types: checked.value.grant_types,
-          response_types: checked.value.response_types,
-          scope: undefined,
-          client_id,
-          client_id_issued_at,
-          created_at: t,
-          expires_at: t + UNAPPROVED_CLIENT_TTL_MS,
-        };
-        clients[client_id] = stored;
-        saveClients();
-        return {
-          client_id,
-          client_id_issued_at,
-          redirect_uris: stored.redirect_uris,
-          ...(stored.client_name ? { client_name: stored.client_name } : {}),
-          token_endpoint_auth_method: 'none',
-          grant_types: stored.grant_types,
-          response_types: stored.response_types,
-        };
-      },
     },
     async authorize(client, params, res) {
       // Exact redirect_uri match is also enforced pre-redirect in middleware; re-verify here.
@@ -336,33 +429,53 @@ export async function createIssuer(
       return mint(grant);
     },
     async exchangeRefreshToken(client, token, scopes, resource) {
+      const t = now();
+      pruneTombstones(t);
       const key0 = digest(token);
       const old = Object.hasOwn(refresh, key0) ? refresh[key0] : undefined;
-      if (!old || old.until <= now() || old.client_id !== client.client_id)
+      if (!old || old.until <= t || old.client_id !== client.client_id)
         throw new InvalidGrantError('Invalid refresh token');
+      const existingChain = old.connection_id ?? old.token_family ?? null;
+      if (revokedKeys.has(key0) || (existingChain && revokedChains.has(existingChain))) {
+        throw new InvalidGrantError('Invalid refresh token');
+      }
       if (resource && resource.href !== old.resource) throw new InvalidTargetError('resource mismatch');
       const granted = scopes?.length ? [...new Set(scopes)] : old.scopes;
       if (!granted.every((s) => old.scopes.includes(s))) throw new InvalidScopeError('Scope was not granted');
-      if (refreshGraceMs > 0) old.until = Math.min(old.until, now() + refreshGraceMs);
+
+      // Link legacy rotated refresh chains synchronously before grace clamping and signing.
+      const token_family = old.connection_id ? undefined : (old.token_family ?? newTokenFamilyId());
+      if (!old.connection_id) old.token_family = token_family;
+
+      if (refreshGraceMs > 0) old.until = Math.min(old.until, t + refreshGraceMs);
       else delete refresh[key0];
-      if (Object.hasOwn(clients, client.client_id) && typeof clients[client.client_id].expires_at === 'number') {
-        clients[client.client_id].expires_at = now() + APPROVED_CLIENT_TTL_MS;
+
+      if (Object.hasOwn(clients, client.client_id) && !isRecognizedStoredClient(clients[client.client_id])) {
+        clients[client.client_id].approved = true;
+        clients[client.client_id].expires_at = t + APPROVED_CLIENT_TTL_MS;
         saveClients();
       }
-      return mint({ ...old, scopes: granted });
+      return mint({ ...old, token_family, scopes: granted, sourceKey: key0 });
     },
     async verifyAccessToken() {
       throw new Error('The issuer does not serve resources');
     },
     async revokeToken(client, { token }) {
+      const t = now();
+      pruneTombstones(t);
       const key0 = digest(token);
       const old = Object.hasOwn(refresh, key0) ? refresh[key0] : undefined;
       if (old?.client_id === client.client_id) {
+        const chainField = old.connection_id ? 'connection_id' : old.token_family ? 'token_family' : null;
+        const chainValue = chainField ? old[chainField] : null;
+        revokedKeys.set(key0, t);
+        if (chainValue) revokedChains.set(chainValue, t);
         delete refresh[key0];
-        // Also clear grace-window predecessor refresh tokens for the same connection only.
-        if (old.connection_id) {
+        // Also clear all grace-window predecessors and pre-inserted in-flight successors in this chain.
+        if (chainField && chainValue) {
           for (const k of Object.keys(refresh)) {
-            if (refresh[k]?.client_id === client.client_id && refresh[k]?.connection_id === old.connection_id) {
+            if (refresh[k]?.client_id === client.client_id && refresh[k]?.[chainField] === chainValue) {
+              revokedKeys.set(k, t);
               delete refresh[k];
             }
           }
@@ -403,51 +516,188 @@ export async function createIssuer(
     res.json({ keys: [key.jwk] });
   });
 
-  // Pre-redirect guard on /authorize: enforce exact registered redirect_uri match
-  // (no loopback port relaxation) and valid nonce before the SDK handler can issue
-  // any error redirect.
+  // Pre-redirect guard on /authorize:
+  // 1. For ALL clients: reject duplicate params, unknown/expired client_id, non-exact
+  //    redirect_uri (no loopback port relaxation), or malformed nonce directly with 400.
+  // 2. For generic DCR clients ('client'): also validate response_type, PKCE S256, state,
+  //    resource, and scope BEFORE the SDK handler can issue a 302 error redirect, preventing
+  //    unauthenticated DCR from turning /authorize into an open redirector before owner consent.
   app.use('/authorize', express.urlencoded({ extended: false, limit: '16kb' }), (req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'POST') return next();
     const p = req.method === 'POST' ? req.body ?? {} : req.query ?? {};
-    const client = typeof p.client_id === 'string' ? getLiveClient(p.client_id) : undefined;
+    for (const v of Object.values(p)) {
+      if (Array.isArray(v)) {
+        return res.status(400).json({ error: 'invalid_request', error_description: 'Duplicate parameter' });
+      }
+    }
+    let client = typeof p.client_id === 'string' ? getLiveClient(p.client_id) : undefined;
+    if (
+      !client &&
+      typeof p.client_id === 'string' &&
+      typeof p.redirect_uri === 'string' &&
+      validateRedirectUri(p.redirect_uri) === p.redirect_uri &&
+      identify(p.redirect_uri) &&
+      p.client_id === digest(p.redirect_uri)
+    ) {
+      // Stateless recognized provider callback: bridge into SDK authorizationHandler without writing disk before owner consent.
+      const t = now();
+      for (const [k, v] of pendingRecognized) if (v.until <= t) pendingRecognized.delete(k);
+      if (pendingRecognized.size >= MAX_PENDING) {
+        pendingRecognized.delete(pendingRecognized.keys().next().value);
+      }
+      client = {
+        redirect_uris: [p.redirect_uri],
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        scope: undefined,
+        client_id: p.client_id,
+        recognized: true,
+      };
+      pendingRecognized.set(p.client_id, { client, until: t + TICKET_TTL_MS });
+    }
     if (!client) {
       return res.status(400).json({ error: 'invalid_client', error_description: 'Invalid client_id' });
     }
-    const requestedRedirect = p.redirect_uri;
-    if (requestedRedirect !== undefined) {
+    let resolvedRedirect = p.redirect_uri;
+    if (resolvedRedirect !== undefined) {
       if (
-        typeof requestedRedirect !== 'string' ||
-        validateRedirectUri(requestedRedirect) !== requestedRedirect ||
+        typeof resolvedRedirect !== 'string' ||
+        validateRedirectUri(resolvedRedirect) !== resolvedRedirect ||
         !Array.isArray(client.redirect_uris) ||
-        !client.redirect_uris.includes(requestedRedirect)
+        !client.redirect_uris.includes(resolvedRedirect)
       ) {
         return res.status(400).json({ error: 'invalid_request', error_description: 'Unregistered redirect_uri' });
       }
-    } else if (!Array.isArray(client.redirect_uris) || client.redirect_uris.length !== 1) {
+    } else if (Array.isArray(client.redirect_uris) && client.redirect_uris.length === 1) {
+      resolvedRedirect = client.redirect_uris[0];
+    } else {
       return res.status(400).json({ error: 'invalid_request', error_description: 'redirect_uri is required' });
     }
     if (p.nonce !== undefined && validateNonce(p.nonce) === null) {
       return res.status(400).json({ error: 'invalid_request', error_description: 'Invalid nonce' });
     }
+
+    if (actorForRedirectUri(resolvedRedirect) === 'client') {
+      if (
+        p.response_type !== 'code' ||
+        !valid(p.code_challenge) ||
+        p.code_challenge_method !== 'S256' ||
+        !validateState(p.state)
+      ) {
+        return res.status(400).json({ error: 'invalid_request', error_description: 'Invalid authorization parameters' });
+      }
+      let resourceObj;
+      try {
+        if (p.resource !== undefined) {
+          resourceObj = chooseResource(new URL(p.resource));
+        } else {
+          resourceObj = chooseResource(undefined);
+        }
+      } catch {
+        return res.status(400).json({ error: 'invalid_target', error_description: 'Invalid or missing resource' });
+      }
+      if (p.scope !== undefined) {
+        const requestedScopes = typeof p.scope === 'string' && p.scope.length ? p.scope.split(' ') : [];
+        if (
+          !requestedScopes.length ||
+          requestedScopes.some((s) => !s || !resourceObj.scopes.includes(s))
+        ) {
+          return res.status(400).json({ error: 'invalid_scope', error_description: 'Unsupported scope' });
+        }
+      }
+    }
+
     next();
   });
 
   app.use('/authorize', authorizationHandler({ provider, ...(rateLimit !== undefined ? { rateLimit } : {}) }));
   app.use('/token', tokenHandler({ provider, ...(rateLimit !== undefined ? { rateLimit } : {}) }));
-  app.use(
-    '/register',
-    clientRegistrationHandler({
-      clientsStore: provider.clientsStore,
-      clientIdGeneration: false,
-      ...(rateLimit !== undefined ? { rateLimit } : {}),
-    })
-  );
+
+  // Custom /register route: validates metadata BEFORE rate limiting so invalid requests
+  // never block recognized callbacks; recognized callbacks use reserved deterministic
+  // capacity; generic clients are per-IP rate-limited and evict only oldest unapproved slots.
+  app.all('/register', (req, res, next) => {
+    if (req.method !== 'POST') {
+      return res.status(405).set('Allow', 'POST').json({ error: 'invalid_request', error_description: 'Method not allowed' });
+    }
+    next();
+  });
+  app.post('/register', express.json({ limit: '16kb' }), (req, res) => {
+    const t = now();
+    const checked = validateRegistrationMetadata(req.body);
+    if (!checked.ok) {
+      return res.status(400).json({ error: 'invalid_client_metadata', error_description: checked.error });
+    }
+
+    // Recognized provider callbacks (ChatGPT / Claude): stateless deterministic registration
+    // (persisted only on owner /approve), immune to invalid spam, generic per-IP rate limits,
+    // and generic capacity exhaustion without writing disk on unauthenticated /register.
+    if (checked.value.actor !== 'client') {
+      if (checked.value.redirect_uris.length !== 1) {
+        return res.status(400).json({ error: 'invalid_client_metadata', error_description: 'Recognized callback must be a single URI' });
+      }
+      const uri = checked.value.redirect_uris[0];
+      return res.status(201).json({
+        client_id: digest(uri),
+        redirect_uris: [uri],
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+      });
+    }
+
+    if (ipLimiter && !ipLimiter.allow(clientIpFromReq(req), t)) {
+      return res.status(429).json({
+        error: 'too_many_requests',
+        error_description: 'Too many client registrations from this address',
+      });
+    }
+
+    pruneClients(t);
+    if (countGenericClients() >= MAX_CLIENTS) {
+      if (!evictOldestUnapprovedGenericClient(t)) {
+        return res.status(503).json({ error: 'server_error', error_description: 'Client registry full' });
+      }
+    }
+
+    const client_id = newClientId();
+    const client_id_issued_at = Math.floor(t / 1000);
+    const stored = {
+      redirect_uris: checked.value.redirect_uris,
+      ...(checked.value.client_name ? { client_name: checked.value.client_name } : {}),
+      token_endpoint_auth_method: 'none',
+      grant_types: checked.value.grant_types,
+      response_types: checked.value.response_types,
+      scope: undefined,
+      client_id,
+      client_id_issued_at,
+      approved: false,
+      created_at: t,
+      expires_at: t + UNAPPROVED_CLIENT_TTL_MS,
+    };
+    clients[client_id] = stored;
+    saveClients();
+    return res.status(201).json({
+      client_id,
+      client_id_issued_at,
+      redirect_uris: stored.redirect_uris,
+      ...(stored.client_name ? { client_name: stored.client_name } : {}),
+      token_endpoint_auth_method: 'none',
+      grant_types: stored.grant_types,
+      response_types: stored.response_types,
+    });
+  });
+
   app.use('/revoke', revocationHandler({ provider, ...(rateLimit !== undefined ? { rateLimit } : {}) }));
 
   let failures = [];
   app.post('/approve', express.urlencoded({ extended: false, limit: '16kb' }), (req, res) => {
     const text = (code, msg) => res.status(code).type('text/plain; charset=utf-8').send(msg);
     const p = req.body ?? {};
+    for (const v of Object.values(p)) {
+      if (Array.isArray(v)) return text(400, 'Invalid form submission.');
+    }
     const info = typeof p.ticket === 'string' ? tickets.get(p.ticket) : undefined;
     if (!info || info.until <= now())
       return text(400, 'This connection request has expired. Start the connection again from the original app.');
@@ -474,8 +724,23 @@ export async function createIssuer(
 
     tickets.delete(p.ticket);
     const connection_id = newConnectionId();
-    if (Object.hasOwn(clients, info.client_id) && typeof clients[info.client_id].expires_at === 'number') {
-      clients[info.client_id].expires_at = now() + APPROVED_CLIENT_TTL_MS;
+    if (Object.hasOwn(clients, info.client_id)) {
+      if (!isRecognizedStoredClient(clients[info.client_id])) {
+        clients[info.client_id].approved = true;
+        clients[info.client_id].expires_at = now() + APPROVED_CLIENT_TTL_MS;
+        saveClients();
+      }
+    } else if (identify(info.redirect_uri) && info.client_id === digest(info.redirect_uri)) {
+      clients[info.client_id] = {
+        redirect_uris: [info.redirect_uri],
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        scope: undefined,
+        client_id: info.client_id,
+        recognized: true,
+      };
+      pendingRecognized.delete(info.client_id);
       saveClients();
     }
     const code = keep(
@@ -489,6 +754,14 @@ export async function createIssuer(
       CODE_TTL_MS
     );
     res.redirect(303, appendRedirectParams(info.redirect_uri, { code, state: info.state, iss: origin }));
+  });
+
+  // Malformed JSON error handler for /register (fail closed as 400 invalid_client_metadata).
+  app.use((err, _req, res, next) => {
+    if (err?.type === 'entity.parse.failed' || err?.status === 400) {
+      return res.status(400).json({ error: 'invalid_client_metadata', error_description: 'Malformed JSON body' });
+    }
+    next(err);
   });
   app.use((req, res) => res.status(404).json({ error: 'not_found' }));
   return { app, settings, metadata, jwk: key.jwk };

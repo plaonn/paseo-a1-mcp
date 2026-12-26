@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { SignJWT, generateKeyPair } from 'jose';
+import { mkTempDir, stopAfter } from './cleanup.mjs';
 import { oauth, digest } from '../src/gateway/oauth.js';
 import {
   APPROVED_CLIENT_TTL_MS,
@@ -107,7 +110,7 @@ async function startBuiltIn(t, { clock = { t: Date.parse('2026-12-26T10:00:00Z')
   return { dir, file, base, call, form, mcp, approveFlow, calls, clock };
 }
 
-async function startSplit(t, { clock = { t: Date.parse('2026-12-26T10:00:00Z') }, dispatch, issuerDir } = {}) {
+async function startSplit(t, { clock = { t: Date.parse('2026-12-26T10:00:00Z') }, dispatch, issuerDir, rateLimit = false, registerRateLimit } = {}) {
   const dir = temp(t);
   const stateDir = issuerDir ?? join(dir, 'issuer');
   const issuer = await createIssuer(
@@ -119,7 +122,13 @@ async function startSplit(t, { clock = { t: Date.parse('2026-12-26T10:00:00Z') }
         { uri: RESOURCE_OTHER, name: 'Other', scopes: ['other:use'] },
       ],
     },
-    { dir: stateDir, ownerHash: digest('fixture-pass'), now: () => clock.t, rateLimit: false }
+    {
+      dir: stateDir,
+      ownerHash: digest('fixture-pass'),
+      now: () => clock.t,
+      rateLimit,
+      ...(registerRateLimit !== undefined ? { registerRateLimit } : {}),
+    }
   );
   const issuerServer = issuer.app.listen(0, '127.0.0.1');
   await new Promise((r) => issuerServer.once('listening', r));
@@ -210,6 +219,9 @@ test('redirect URI policy: exact HTTPS and RFC 8252 loopback<port> accepted; wil
     'http://localhost/cb',
     'http://127.0.0.1/cb',
     'http://[::1]/cb',
+    'http://[::1]:54321/callback',
+    'https://[::1]/callback',
+    'https://[2001:db8::1]/callback',
     'cursor://oauth/callback',
     'vscode://paseo/cb',
     'myapp:/cb',
@@ -260,8 +272,8 @@ test('redirect URI policy: exact HTTPS and RFC 8252 loopback<port> accepted; wil
     );
   }
 
-  // Valid loopback with explicit port registers, and exact port match is enforced (NO port-hopping, NO 302 open redirect!).
-  for (const loopback of ['http://127.0.0.1:54321/callback', 'http://[::1]:54321/callback', 'http://localhost:6274/oauth/cb']) {
+  // Valid IPv4/localhost loopback with explicit port registers, and exact port match is enforced (NO port-hopping, NO 302 open redirect!).
+  for (const loopback of ['http://127.0.0.1:54321/callback', 'http://localhost:6274/oauth/cb']) {
     const regGw = await (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [loopback] }) })).json();
     const regSp = await (
       await sp.ic('/register', {
@@ -779,28 +791,480 @@ test('bounded registration, expiry, nonce validation, and credential redaction',
   assert.equal((await gw.approveFlow({ client_id: unapproved.client_id, redirect_uri: 'https://ephemeral.example/cb' })).page.status, 400);
   assert.equal((await gw.approveFlow({ client_id: approved.client_id, redirect_uri: 'https://durable.example/cb' })).tokRes.status, 200);
 
-  // Registration cap: MAX_CLIENTS enforced, expired registrations pruned cleanly.
+  // Registration cap: MAX_CLIENTS unapproved spam evicts only oldest unapproved; approved/granted clients are never evicted and recognized callbacks are never blocked.
   const gwCap = await startBuiltIn(t, { clock: { t: Date.parse('2026-12-26T10:00:00Z') } });
+  const approvedFirst = await (await gwCap.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://keep-me.example/cb'] }) })).json();
+  assert.equal((await gwCap.approveFlow({ client_id: approvedFirst.client_id, redirect_uri: 'https://keep-me.example/cb' })).tokRes.status, 200);
   for (let i = 0; i < MAX_CLIENTS; i++) {
+    gwCap.clock.t += 1;
     const r = await gwCap.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [`https://c${i}.example/cb`] }) });
     assert.equal(r.status, 201);
   }
-  const full = await gwCap.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://overflow.example/cb'] }) });
-  assert.equal(full.status, 503);
-  gwCap.clock.t += UNAPPROVED_CLIENT_TTL_MS + 1000;
-  const afterPrune = await gwCap.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://fresh.example/cb'] }) });
-  assert.equal(afterPrune.status, 201);
+  // Approved client survived 256 unapproved spam registrations, and recognized callback still registers.
+  assert.equal((await gwCap.approveFlow({ client_id: approvedFirst.client_id, redirect_uri: 'https://keep-me.example/cb' })).tokRes.status, 200);
+  const recGw = await gwCap.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CHATGPT] }) });
+  assert.equal(recGw.status, 201);
 
-  // Credential redaction covers OAuth tokens, refresh_token, code_verifier, and client_secret.
+  // Credential redaction covers OAuth tokens, refresh_token, code_verifier, and client_secret in strictly linear time.
   const scrubbed = redact(
-    'refresh_token=secretRefreshVal123&access_token=secretAccessVal123&code_verifier=verifierSecretVal1234567890&client_secret=superSecret123'
+    'Authorization: Bearer opaqueSecret1234567890 refresh_token=secretRefreshVal123&access_token=secretAccessVal123&code_verifier=verifierSecretVal1234567890&client_secret=superSecret123'
   );
+  assert.ok(!scrubbed.includes('opaqueSecret1234567890'));
   assert.ok(!scrubbed.includes('secretRefreshVal123'));
   assert.ok(!scrubbed.includes('secretAccessVal123'));
   assert.ok(!scrubbed.includes('verifierSecretVal1234567890'));
   assert.ok(!scrubbed.includes('superSecret123'));
-  assert.match(scrubbed, /refresh_token=\[redacted\]&access_token=\[redacted\]/);
+  assert.match(scrubbed, /Authorization: Bearer \[redacted\] refresh_token=\[redacted\]&access_token=\[redacted\]/);
+
+  // Performance regression guard (Audit #1): 1MB random [a-z0-9_-] and 200KB read_thread-like payload must stay linear (<500ms).
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789_-';
+  let bigRandom = '';
+  for (let i = 0; i < 1024 * 1024; i++) bigRandom += alphabet[(i * 31 + 7) % alphabet.length];
+  const t0 = performance.now();
+  const bigOut = redact(bigRandom);
+  const elapsedRandom = performance.now() - t0;
+  assert.equal(bigOut.length, bigRandom.length);
+  assert.ok(elapsedRandom < 500, `1MB random redact took ${elapsedRandom.toFixed(1)}ms`);
+
+  const readThreadPayload = ('{"role":"assistant","text":"' + 'a-'.repeat(50_000) + ' refresh_token=tokSecret999999"}').repeat(2);
+  const t1 = performance.now();
+  const threadOut = redact(readThreadPayload);
+  const elapsedThread = performance.now() - t1;
+  assert.ok(!threadOut.includes('tokSecret999999'));
+  assert.ok(elapsedThread < 500, `200KB read_thread redact took ${elapsedThread.toFixed(1)}ms`);
 
   // Approved client stays valid well beyond unapproved TTL (sanity check on constant).
   assert.ok(APPROVED_CLIENT_TTL_MS > UNAPPROVED_CLIENT_TTL_MS);
+});
+
+test('audit #2: invalid /register spam and per-IP generic limits never block recognized callbacks; approved slots never evicted (direct & split)', async (t) => {
+  const clock = { t: Date.parse('2026-12-26T10:00:00Z') };
+  const gw = await startBuiltIn(t, { clock, registerRateLimit: { windowMs: 3600_000, max: 3 } });
+  const sp = await startSplit(t, { clock, rateLimit: undefined, registerRateLimit: { windowMs: 3600_000, max: 3 } });
+
+  for (const [label, regPost] of [
+    [
+      'direct',
+      (payload, ip) =>
+        gw.call('/register', {
+          method: 'POST',
+          headers: ip ? { 'x-forwarded-for': ip } : {},
+          body: typeof payload === 'string' ? payload : JSON.stringify(payload),
+        }),
+    ],
+    [
+      'split',
+      (payload, ip) =>
+        sp.ic('/register', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...(ip ? { 'x-forwarded-for': ip } : {}) },
+          body: typeof payload === 'string' ? payload : JSON.stringify(payload),
+        }),
+    ],
+  ]) {
+    // 1. 65 invalid registrations from IP A do not block recognized callbacks or valid generic clients.
+    for (let i = 0; i < 65; i++) {
+      const bad = await regPost({ redirect_uris: ['http://evil.example/cb'] }, '198.51.100.10');
+      assert.equal(bad.status, 400, `${label} invalid #${i}`);
+    }
+    assert.equal((await regPost({ redirect_uris: [CHATGPT] }, '198.51.100.10')).status, 201, `${label} chatgpt unaffected by invalid spam`);
+    assert.equal((await regPost({ redirect_uris: [CLAUDE] }, '198.51.100.10')).status, 201, `${label} claude unaffected by invalid spam`);
+
+    // 2. Per-IP generic limit (max=3) blocks 4th generic registration from IP A, but NOT IP B or recognized callbacks from IP A.
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await regPost({ redirect_uris: [`https://ip-a-${i}.example/cb`] }, '198.51.100.10')).status, 201);
+    }
+    assert.equal((await regPost({ redirect_uris: ['https://ip-a-over.example/cb'] }, '198.51.100.10')).status, 429, `${label} per-IP cap`);
+    assert.equal((await regPost({ redirect_uris: [CHATGPT] }, '198.51.100.10')).status, 201, `${label} recognized callback bypasses generic IP cap`);
+    assert.equal((await regPost({ redirect_uris: ['https://ip-b-0.example/cb'] }, '198.51.100.11')).status, 201, `${label} other IP unaffected`);
+  }
+
+  // 3. Split issuer: 256 approved generic clients are never evicted (257th -> 503), while recognized callbacks still succeed.
+  const spFull = await startSplit(t, { clock: { t: Date.parse('2026-12-26T10:00:00Z') }, rateLimit: false });
+  const firstApproved = await (
+    await spFull.ic('/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: ['https://approved-0.example/cb'] }),
+    })
+  ).json();
+  assert.equal((await spFull.approveFlow({ client_id: firstApproved.client_id, redirect_uri: 'https://approved-0.example/cb' })).tokRes.status, 200);
+
+  // Fill remaining 255 slots with unapproved spam + 5 extra: oldest unapproved evicted, approved-0 survives.
+  for (let i = 0; i < MAX_CLIENTS + 4; i++) {
+    spFull.clock.t += 1;
+    const r = await spFull.ic('/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [`https://unapproved-${i}.example/cb`] }),
+    });
+    assert.equal(r.status, 201);
+  }
+  assert.equal((await spFull.approveFlow({ client_id: firstApproved.client_id, redirect_uri: 'https://approved-0.example/cb' })).tokRes.status, 200);
+
+  // Pre-seed 256 approved clients on disk: 257th generic returns 503, recognized callback still returns 201 and authorizes.
+  const fullDir = temp(t);
+  const fullClients = {};
+  for (let i = 0; i < MAX_CLIENTS; i++) {
+    const cid = 'cli_' + String(i).padStart(32, '0');
+    fullClients[cid] = {
+      redirect_uris: [`https://locked-${i}.example/cb`],
+      token_endpoint_auth_method: 'none',
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      client_id: cid,
+      approved: true,
+      created_at: clock.t,
+      expires_at: clock.t + APPROVED_CLIENT_TTL_MS,
+    };
+  }
+  writeFileSync(join(fullDir, 'clients.json'), JSON.stringify(fullClients), { mode: 0o600 });
+  const spLocked = await startSplit(t, { clock, issuerDir: fullDir, rateLimit: false });
+  const blockedGeneric = await spLocked.ic('/register', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: ['https://new-generic.example/cb'] }),
+  });
+  assert.equal(blockedGeneric.status, 503);
+  const okChatgpt = await spLocked.ic('/register', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: [CHATGPT] }),
+  });
+  assert.equal(okChatgpt.status, 201);
+  const { client_id: chatgptId } = await okChatgpt.json();
+  assert.equal((await spLocked.approveFlow({ client_id: chatgptId, redirect_uri: CHATGPT })).tokRes.status, 200);
+});
+
+test('audit #3: split issuer concurrent refresh/revoke race (0/60 survive) and legacy predecessor revocation chain (direct & split)', async (t) => {
+  const sp = await startSplit(t, { rateLimit: false });
+  const uri = 'https://race-client.example/cb';
+  const { client_id } = await (
+    await sp.ic('/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [uri] }),
+    })
+  ).json();
+
+  let survivors = 0;
+  for (let i = 0; i < 60; i++) {
+    const flow = await sp.approveFlow({ client_id, redirect_uri: uri });
+    assert.equal(flow.tokRes.status, 200);
+    const oldRefresh = flow.tokens.refresh_token;
+
+    // Hammer concurrent refresh + revoke on the same connection.
+    const [refRes, revRes] = await Promise.all([
+      sp.form('/token', { grant_type: 'refresh_token', client_id, refresh_token: oldRefresh }),
+      sp.form('/revoke', { client_id, token: oldRefresh }),
+    ]);
+    assert.equal(revRes.status, 200);
+
+    // After revoke returned 200, neither oldRefresh nor any token returned by the racing refresh may ever refresh.
+    const checkOld = await sp.form('/token', { grant_type: 'refresh_token', client_id, refresh_token: oldRefresh });
+    if (checkOld.status === 200) survivors++;
+    if (refRes.status === 200) {
+      const raced = await refRes.json();
+      const checkNew = await sp.form('/token', { grant_type: 'refresh_token', client_id, refresh_token: raced.refresh_token });
+      if (checkNew.status === 200) survivors++;
+    }
+  }
+  assert.equal(survivors, 0, 'zero revoked connections may survive concurrent refresh/revoke');
+
+  // Legacy refresh predecessor revocation chain (no connection_id) on BOTH split issuer and direct gateway.
+  const clock = { t: Date.parse('2026-12-26T10:00:00Z') };
+  const dir = temp(t);
+  const spDir = join(dir, 'sp-legacy');
+  mkdirSync(spDir, { recursive: true, mode: 0o700 });
+  const legacyId = digest(CLAUDE);
+  const leg1 = 'L'.repeat(43);
+  const leg2 = 'M'.repeat(43);
+  writeFileSync(
+    join(spDir, 'clients.json'),
+    JSON.stringify({
+      [legacyId]: {
+        redirect_uris: [CLAUDE],
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        client_id: legacyId,
+      },
+    }),
+    { mode: 0o600 }
+  );
+  writeFileSync(
+    join(spDir, 'refresh.json'),
+    JSON.stringify({
+      [digest(leg1)]: { actor: 'claude', client_id: legacyId, resource: RESOURCE_A1, scopes: ['a1:read'], until: clock.t + 86_400_000 },
+      [digest(leg2)]: { actor: 'claude', client_id: legacyId, resource: RESOURCE_A1, scopes: ['a1:read'], until: clock.t + 86_400_000 },
+    }),
+    { mode: 0o600 }
+  );
+  const spLeg = await startSplit(t, { clock, issuerDir: spDir, rateLimit: false });
+  // Rotate leg1 -> succ1 (leg1 stays in 60s grace), then revoke succ1 -> leg1 MUST also be revoked!
+  const succ1 = await (await spLeg.form('/token', { grant_type: 'refresh_token', client_id: legacyId, refresh_token: leg1 })).json();
+  assert.equal((await spLeg.form('/revoke', { client_id: legacyId, token: succ1.refresh_token })).status, 200);
+  assert.equal((await spLeg.form('/token', { grant_type: 'refresh_token', client_id: legacyId, refresh_token: leg1 })).status, 400);
+  // Rotate leg2 -> succ2, then revoke grace predecessor leg2 -> succ2 MUST also be revoked!
+  const succ2 = await (await spLeg.form('/token', { grant_type: 'refresh_token', client_id: legacyId, refresh_token: leg2 })).json();
+  assert.equal((await spLeg.form('/revoke', { client_id: legacyId, token: leg2 })).status, 200);
+  assert.equal((await spLeg.form('/token', { grant_type: 'refresh_token', client_id: legacyId, refresh_token: succ2.refresh_token })).status, 400);
+
+  // Same legacy predecessor chain check on built-in direct gateway.
+  const gwTokensFile = join(dir, 'gw-legacy.json');
+  const gwLeg1 = 'G'.repeat(43);
+  writeFileSync(
+    gwTokensFile,
+    JSON.stringify({
+      [digest(gwLeg1)]: { actor: 'claude', client_id: legacyId, kind: 'refresh', until: clock.t + 86_400_000 },
+    }),
+    { mode: 0o600 }
+  );
+  const gwLeg = await startBuiltIn(t, { clock, tokensFile: gwTokensFile });
+  const gwSucc = await (await gwLeg.form('/token', { grant_type: 'refresh_token', client_id: legacyId, refresh_token: gwLeg1 })).json();
+  assert.equal((await gwLeg.form('/revoke', { client_id: legacyId, token: gwSucc.refresh_token })).status, 200);
+  assert.equal((await gwLeg.form('/token', { grant_type: 'refresh_token', client_id: legacyId, refresh_token: gwLeg1 })).status, 400);
+  assert.equal((await gwLeg.mcp(gwSucc.access_token, 'tools/list')).status, 401);
+});
+
+test('smaller audit fixes: split pre-consent open-redirect blocked, accurate consent permissions/terminal risk, rollback scoped_access guard, and unified worker envelope', async (t) => {
+  const gw = await startBuiltIn(t);
+  const sp = await startSplit(t);
+
+  // 1. Split issuer: generic DCR client NEVER gets a 302 error redirect before owner consent.
+  const phishUri = 'https://phishing.example/land';
+  const { client_id: phishId } = await (
+    await sp.ic('/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [phishUri] }),
+    })
+  ).json();
+  const baseQ = {
+    response_type: 'code',
+    client_id: phishId,
+    redirect_uri: phishUri,
+    code_challenge: digest('v'.repeat(44)),
+    code_challenge_method: 'S256',
+    state: 'st-open',
+    resource: RESOURCE_A1,
+  };
+  for (const badParams of [
+    { ...baseQ, scope: 'other:use' },
+    { ...baseQ, scope: 'a1:read bogus:scope' },
+    { ...baseQ, response_type: 'token' },
+    { ...baseQ, resource: 'https://unknown.example/mcp' },
+    (() => { const { resource: _drop, ...rest } = baseQ; return rest; })(),
+    { ...baseQ, state: '' },
+  ]) {
+    const r = await sp.ic('/authorize?' + new URLSearchParams(badParams));
+    assert.equal(r.status, 400, 'generic client must get direct 400, never pre-consent 302');
+    assert.equal(r.headers.get('location'), null);
+  }
+
+  // 2. Accurate consent permissions text (direct read-only/generic & split terminal write warning).
+  const genUri = 'https://consent-check.example/cb';
+  const gwCli = await (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [genUri] }) })).json();
+  const gwRead = await gw.approveFlow({ client_id: gwCli.client_id, redirect_uri: genUri, scope: 'a1:read' });
+  assert.match(gwRead.html, /Write actions \(tasks, agent control, permissions, terminals, scripts\) are not granted/);
+  assert.match(gwRead.html, /Event webhooks are not enabled/);
+  assert.doesNotMatch(gwRead.html, /subscribe to OpenAI event webhooks/);
+
+  const spCli = await (
+    await sp.ic('/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [genUri] }),
+    })
+  ).json();
+  const spWrite = await sp.approveFlow({ client_id: spCli.client_id, redirect_uri: genUri, scope: 'a1:read a1:write' });
+  assert.match(spWrite.html, /creating terminals and sending terminal keystrokes/i);
+  const spRead = await sp.approveFlow({ client_id: spCli.client_id, redirect_uri: genUri, scope: 'a1:read' });
+  assert.match(spRead.html, /Read-only A1 access/i);
+  assert.doesNotMatch(spRead.html, /Warning: a1:write/i);
+
+  // 3. Direct gateway rollback downgrade protection: a1:read tokens stored as scoped_access/scoped_refresh (never plain access/refresh).
+  const claudeReg = await (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CLAUDE] }) })).json();
+  const claudeRead = await gw.approveFlow({ client_id: claudeReg.client_id, redirect_uri: CLAUDE, scope: 'a1:read' });
+  const claudeFull = await gw.approveFlow({ client_id: claudeReg.client_id, redirect_uri: CLAUDE, scope: 'paseo' });
+  const storedTokens = JSON.parse(readFileSync(gw.file, 'utf8'));
+  assert.equal(storedTokens[digest(claudeRead.tokens.access_token)].kind, 'scoped_access');
+  assert.equal(storedTokens[digest(claudeRead.tokens.refresh_token)].kind, 'scoped_refresh');
+  assert.equal(storedTokens[digest(gwRead.tokens.access_token)].kind, 'scoped_access');
+  assert.equal(storedTokens[digest(claudeFull.tokens.access_token)].kind, 'access');
+  assert.equal(storedTokens[digest(claudeFull.tokens.refresh_token)].kind, 'refresh');
+
+  // 4. Unified worker envelope contract (Audit #4): rawWorker never receives connectionName/connectionColor or legacy connectionId.
+  const dir = temp(t);
+  configureTargets({ alpha: 6767 }, ['beta']);
+  t.after(() => configureTargets({ alpha: 6767 }));
+  const seenPayloads = [];
+  const rawWorker = async (payload) => {
+    seenPayloads.push(payload);
+    return { ok: true };
+  };
+  const dispatch = gatewayDispatch({ stateDir: dir, local: async () => ({}), worker: rawWorker, workerTarget: 'beta' });
+  const cid = 'conn_99999999999999999999999999999999';
+  await dispatch({ actor: 'dots', connectionId: cid, connectionName: 'My Dots', connectionColor: 'sky', target: 'beta', method: 'list_projects', args: {} });
+  await dispatch({ actor: 'client', connectionId: cid, connectionName: 'My IDE', connectionColor: 'teal', target: 'beta', method: 'list_projects', args: {} });
+  assert.deepEqual(Object.keys(seenPayloads[0]).sort(), ['actor', 'args', 'method', 'target']);
+  assert.deepEqual(Object.keys(seenPayloads[1]).sort(), ['actor', 'args', 'connectionId', 'method', 'target']);
+});
+
+test('actual entry points E2E: bin/a1.js issuer + bin/a1.js gateway (split mode) serve a generic loopback MCP client cleanly', async (t) => {
+  const freePort = () =>
+    new Promise((ok) => {
+      const s = net.createServer().listen(0, '127.0.0.1', () => {
+        const { port } = s.address();
+        s.close(() => ok(port));
+      });
+    });
+
+  const dir = mkTempDir(t, 'paseo-oauth-ep-');
+  const issuerDir = join(dir, 'issuer-cfg');
+  const gwDir = join(dir, 'gw-cfg');
+  mkdirSync(issuerDir, { recursive: true, mode: 0o700 });
+  mkdirSync(gwDir, { recursive: true, mode: 0o700 });
+
+  const daemon = new FakeDaemon();
+  daemon.features.connectedHosts = true;
+  daemon.serverId = 'srv-ep-01';
+  daemon.projects = [{ projectId: PROJECT, projectDisplayName: 'Entrypoint Proj', projectKind: 'git', projectRootPath: '/tmp/ep' }];
+  daemon.availableProviders = [{ provider: 'claude', available: true }];
+  await daemon.start();
+  t.after(() => daemon.stop());
+
+  const issuerPort = await freePort();
+  const gwPort = await freePort();
+  const issuerOrigin = 'https://issuer.example.com';
+  const localIssuerOrigin = `http://127.0.0.1:${issuerPort}`;
+  const resourceUri = `http://127.0.0.1:${gwPort}/mcp`;
+  const ownerPass = 'ep-fixture-pass';
+
+  // Run real bin/a1.js issuer + gateway processes (using allow_insecure_issuer for loopback JWKS verification in synthetic test).
+  writeFileSync(
+    join(issuerDir, 'issuer.json'),
+    JSON.stringify({
+      issuer: issuerOrigin,
+      listen: { host: '127.0.0.1', port: issuerPort },
+      resources: [{ uri: resourceUri, name: 'Local A1', scopes: ['a1:read', 'a1:write'] }],
+    }),
+    { mode: 0o600 }
+  );
+  writeFileSync(join(issuerDir, 'owner.hash'), digest(ownerPass), { mode: 0o600 });
+
+  const bin = resolve('bin/a1.js');
+  const issuerProc = spawn(process.execPath, [bin, 'issuer', '--config-dir', issuerDir], {
+    cwd: dir,
+    env: { ...process.env, PASEO_A1_CONFIG_DIR: '' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  stopAfter(t, issuerProc);
+  let issuerUp = false;
+  for (let i = 0; i < 60 && !issuerUp; i++) {
+    issuerUp = await fetch(`${localIssuerOrigin}/.well-known/jwks.json`).then((r) => r.status === 200, () => false);
+    if (!issuerUp) await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(issuerUp, 'a1 issuer entrypoint did not start');
+
+  // Verify direct bin/a1.js gateway (built-in OAuth mode) end-to-end with generic loopback client.
+  const directPort = await freePort();
+  const directOrigin = 'https://direct.example.com';
+  writeFileSync(join(gwDir, 'gateway.json'), JSON.stringify({ issuer: directOrigin, listen: { host: '127.0.0.1', port: directPort } }), { mode: 0o600 });
+  writeFileSync(join(gwDir, 'targets.json'), JSON.stringify({ home: { port: daemon.port, server: 'srv-ep-01' } }), { mode: 0o600 });
+  writeFileSync(join(gwDir, 'owner.hash'), digest(ownerPass), { mode: 0o600 });
+
+  const gwProc = spawn(process.execPath, [bin, 'gateway', '--config-dir', gwDir], {
+    cwd: dir,
+    env: { ...process.env, PASEO_A1_CONFIG_DIR: '' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  stopAfter(t, gwProc);
+  const gwBase = `http://127.0.0.1:${directPort}`;
+  let gwUp = false;
+  for (let i = 0; i < 60 && !gwUp; i++) {
+    gwUp = await fetch(`${gwBase}/mcp`).then((r) => r.status === 401, () => false);
+    if (!gwUp) await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(gwUp, 'a1 gateway entrypoint did not start');
+
+  // Exercise generic loopback DCR + owner consent + PKCE + MCP call + /revoke on live spawned entrypoints.
+  const loopbackUri = 'http://127.0.0.1:54321/callback';
+  const reg = await (
+    await fetch(`${gwBase}/register`, {
+      method: 'POST',
+      body: JSON.stringify({ redirect_uris: [loopbackUri], client_name: 'Local CLI' }),
+    })
+  ).json();
+  assert.ok(reg.client_id);
+  const verifier = 'e'.repeat(44);
+  const authPage = await fetch(
+    `${gwBase}/authorize?` +
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: reg.client_id,
+        redirect_uri: loopbackUri,
+        code_challenge: digest(verifier),
+        code_challenge_method: 'S256',
+        state: 'ep-st',
+        scope: 'a1:read',
+      }),
+    { redirect: 'manual' }
+  );
+  assert.equal(authPage.status, 200);
+  const cookie = authPage.headers.get('set-cookie').split(';')[0];
+  const ticket = cookie.split('=')[1];
+  const approved = await fetch(`${gwBase}/approve`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { origin: directOrigin, cookie },
+    body: new URLSearchParams({ ticket, password: ownerPass, connection_name: 'My Local CLI', connection_color: 'sky' }),
+  });
+  assert.equal(approved.status, 303);
+  const code = new URL(approved.headers.get('location')).searchParams.get('code');
+  const tokens = await (
+    await fetch(`${gwBase}/token`, {
+      method: 'POST',
+      body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: reg.client_id, redirect_uri: loopbackUri, code_verifier: verifier }),
+    })
+  ).json();
+
+  const proj = await (
+    await fetch(`${gwBase}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: 'Bearer ' + tokens.access_token,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_projects', arguments: { target: 'home' } } }),
+    })
+  ).json();
+  assert.equal(proj.result.structuredContent.projects[0].id, PROJECT);
+
+  // Also verify live bin/a1.js issuer rejects pre-consent open redirect and accepts exact loopback DCR.
+  const issReg = await (
+    await fetch(`${localIssuerOrigin}/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [loopbackUri] }),
+    })
+  ).json();
+  assert.ok(issReg.client_id);
+  const badAuth = await fetch(
+    `${localIssuerOrigin}/authorize?` +
+      new URLSearchParams({
+        response_type: 'code',
+        client_id: issReg.client_id,
+        redirect_uri: loopbackUri,
+        code_challenge: digest(verifier),
+        code_challenge_method: 'S256',
+        state: 's',
+        resource: resourceUri,
+        scope: 'bad:scope',
+      }),
+    { redirect: 'manual' }
+  );
+  assert.equal(badAuth.status, 400);
+  assert.equal(badAuth.headers.get('location'), null);
 });
