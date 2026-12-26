@@ -793,6 +793,7 @@ export async function createIssuer(
       const code = req.path === '/register' ? 'invalid_client_metadata' : 'invalid_request';
       return res.status(400).json({ error: code, error_description: 'Malformed request body' });
     }
+    console.error('Issuer internal error', err?.name || 'Error');
     return res.status(500).json({ error: 'server_error', error_description: 'Internal server error' });
   });
   app.use((req, res) => res.status(404).json({ error: 'not_found' }));

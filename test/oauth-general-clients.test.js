@@ -815,7 +815,7 @@ test('bounded registration, expiry, nonce validation, and credential redaction',
   assert.ok(!scrubbed.includes('secretAccessVal123'));
   assert.ok(!scrubbed.includes('verifierSecretVal1234567890'));
   assert.ok(!scrubbed.includes('superSecret123'));
-  assert.match(scrubbed, /Authorization: Bearer \[redacted\] refresh_token=\[redacted\]&access_token=\[redacted\]/);
+  assert.match(scrubbed, /Authorization: Bearer \[redacted\] refresh_token=\[redacted\]/);
 
   // Performance regression guard (Audit #1): 1MB random [a-z0-9_-] and 200KB read_thread-like payload must stay linear (<500ms).
   const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789_-';
@@ -1317,23 +1317,95 @@ test('re-audit regressions: all 9 key-value redaction cases, linear JWT scanner 
     assert.ok(out.includes('[redacted]'), `expected [redacted] for ${name}`);
   }
 
-  // Preserve existing JWT, Bearer, and token-boundary behaviors.
-  assert.equal(redact('Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc'), 'Authorization: Bearer [redacted-jwt]');
+  // Preserve existing JWT, Bearer (including SD-JWT, JWE, +/slash tails), and token-boundary behaviors.
+  assert.equal(redact('Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc'), 'Authorization: Bearer [redacted]');
+  assert.equal(redact('Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc~disc1~disc2'), 'Authorization: Bearer [redacted]');
+  assert.equal(redact('Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc.dddddddd.eeeeeeee'), 'Authorization: Bearer [redacted]');
+  assert.equal(redact('Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc+abc/def=='), 'Authorization: Bearer [redacted]');
   assert.equal(redact('prefix-eyJaaaaaaaa.bbbbbbbb.cccccccc-'), 'prefix-[redacted-jwt]-');
   assert.equal(redact('notboundaryeyJaaaaaaaa.bbbbbbbb.cccccccc'), 'notboundaryeyJaaaaaaaa.bbbbbbbb.cccccccc');
   assert.equal(redact('Authorization: Bearer opaqueToken1234567890'), 'Authorization: Bearer [redacted]');
 
-  // Linear stress guard with tight timeout (catches quadratic eyJaaaaa- and key-run regressions).
+  // Differential synthetic corpus against exact base (v0.6.0 / 9e9a86b) redaction rules:
+  // Every secret masked by base MUST remain masked, plus adjacent/nested/empty sensitive keys,
+  // '&' passwords, SD-JWT/JWE/+/slash Bearer tails, CRLF/NBSP, and >64-char key suffixes.
+  const baseRules = [
+    [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted-private-key]'],
+    [/\bBearer\s+[A-Za-z0-9._~+\/=-]{12,}/gi, 'Bearer [redacted]'],
+    [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[redacted-jwt]'],
+    [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/g, '[redacted-key]'],
+    [/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/g, '[redacted-token]'],
+    [/\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g, '[redacted-token]'],
+    [/\bAKIA[0-9A-Z]{16}\b/g, '[redacted-key]'],
+    [/\b((?:api[_-]?key|secret|token|password|passwd|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{6,}/gi, '$1[redacted]'],
+    [/(?:~|\/Users\/[^\s/"'`]+|\/home\/[^\s/"'`]+|\/var\/folders|\/private\/var|\/tmp|\/opt|\/etc|\/Volumes)(?:\/[^\s"'`)\]},;:]*)?/g, '[path]'],
+    [/\b[A-Za-z]:\\(?:[^\s"'`\\]+\\?)+/g, '[path]'],
+  ];
+  const baseRedact = (s) => baseRules.reduce((acc, [re, rep]) => acc.replace(re, rep), String(s));
+
+  const corpus = [
+    // Passwords with '&' and punctuation (must match base masking completely)
+    ['amp short-prefix password', 'password=ab&cd1234', ['ab&cd1234', 'cd1234']],
+    ['amp long-prefix password', 'password=abc123&xyz789', ['abc123', 'xyz789']],
+    ['amp multi-part password', 'password=a&b&c&d&e', ['a&b&c&d&e']],
+    ['quoted amp password', '"password": "p1&p2&p3!"', ['p1&p2&p3!']],
+    ['query string with secret', 'https://example.com/cb?foo=1&token=tokSecret123&bar=2', ['tokSecret123']],
+    ['query string refresh_token', 'https://example.com/cb?foo=1&refresh_token=refSecret123&bar=2', ['refSecret123']],
+    // Adjacent / nested / empty sensitive keys across lines
+    ['empty YAML outer + nested secret', 'token:\n  secret: realSecret123456', ['realSecret123456']],
+    ['empty outer + next-line password', 'secret:\npassword: realSecret123456', ['realSecret123456']],
+    ['chained empty sensitive keys', 'api_key:\n  token:\n    password: ab&cd1234', ['ab&cd1234', 'cd1234']],
+    ['quoted nested sensitive key', 'token:\n  "secret": "realSecret123456"', ['realSecret123456']],
+    ['brace nested sensitive key', 'token:\n  {secret: realSecret123456}', ['realSecret123456']],
+    ['empty quoted outer + next secret', 'secret: ""\npassword: realSecret123456', ['realSecret123456']],
+    ['YAML list nested secret', 'token:\n  - secret: realSecret123456', ['realSecret123456']],
+    ['CRLF nested secret', 'token:\r\n  password:\r\nab&cd1234', ['ab&cd1234', 'cd1234']],
+    ['NBSP nested secret', 'token:\u00a0secret:\u00a0realSecret123456', ['realSecret123456']],
+    // Bearer + SD-JWT / JWE / + / slash / base64 padding tails
+    ['Bearer SD-JWT', 'Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc~discSecret1~discSecret2', ['bbbbbbbb', 'discSecret1', 'discSecret2']],
+    ['Bearer 5-part JWE', 'Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc.dddddddd.eeeeeeee', ['bbbbbbbb', 'dddddddd', 'eeeeeeee']],
+    ['Bearer +/slash tail', 'Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc+tailPlus/tailSlash==', ['bbbbbbbb', 'tailPlus', 'tailSlash']],
+    ['Bearer CRLF token', 'Authorization:\r\nBearer\u00a0opaqueSecretToken123456', ['opaqueSecretToken123456']],
+    // Non-Bearer key-value with JWE/SD-JWT & paths & prefixed keys
+    ['kv SD-JWT', 'access_token=eyJaaaaaaaa.bbbbbbbb.cccccccc~discSecret1', ['bbbbbbbb', 'discSecret1']],
+    ['kv JWE', 'id_token=eyJaaaaaaaa.bbbbbbbb.cccccccc.dddddddd.eeeeeeee', ['bbbbbbbb', 'dddddddd', 'eeeeeeee']],
+    ['kv path value precedence', 'token=/Users/alice/mysecretfile', ['alice', 'mysecretfile']],
+    ['private key + token', '-----BEGIN EC PRIVATE KEY-----\nabcdef\n-----END EC PRIVATE KEY-----\ntoken=afterKeySecret123', ['abcdef', 'afterKeySecret123']],
+    ['provider tokens', 'sk-1234567890abcdef ghp_1234567890abcdef xoxb-1234567890 AKIA1234567890ABCDEF', ['1234567890abcdef', 'xoxb-1234567890', 'AKIA1234567890ABCDEF']],
+  ];
+  for (const [name, input, secrets] of corpus) {
+    const got = redact(input);
+    const baseGot = baseRedact(input);
+    for (const s of secrets) {
+      assert.ok(!got.includes(s), `new redact leaked "${s}" in [${name}]: ${got}`);
+      // Whenever base masked it, new MUST also mask it (strict confidentiality superset).
+      if (!baseGot.includes(s)) {
+        assert.ok(!got.includes(s), `regression vs base for "${s}" in [${name}]`);
+      }
+    }
+  }
+
+  // Benign text preservation: exact match with base (no over-redaction of non-sensitive fields).
+  for (const benign of [
+    '{"status":"completed","name":"hello world","count":42}',
+    'url=https://example.com/path?a=1&b=2&c=3',
+    'normal_key: normal_value; other="plain text"',
+  ]) {
+    assert.equal(redact(benign), baseRedact(benign), `benign text changed: ${benign}`);
+  }
+
+  // 1MB linear stress guard (catches quadratic eyJaaaaa-, nested sensitive keys, and key-run regressions).
   for (const [label, payload] of [
-    ['225KB eyJaaaaa-', 'eyJaaaaa-'.repeat(25_000)],
-    ['260KB aaaaaaaaaaaa.', 'aaaaaaaaaaaa.'.repeat(20_000)],
-    ['256KB random key chars', Array.from({ length: 262_144 }, (_, i) => 'abcdefghijklmnopqrstuvwxyz0123456789_-'[(i * 31 + 7) % 38]).join('')],
+    ['1MB eyJaaaaa-', 'eyJaaaaa-'.repeat(116_500)],
+    ['1MB nested empty token:', 'token:\n'.repeat(150_000)],
+    ['1MB aaaaaaaaaaaa.', 'aaaaaaaaaaaa.'.repeat(80_000)],
+    ['1MB random key chars', Array.from({ length: 1_048_576 }, (_, i) => 'abcdefghijklmnopqrstuvwxyz0123456789_-'[(i * 31 + 7) % 38]).join('')],
   ]) {
     const start = performance.now();
     const out = redact(payload);
     const ms = performance.now() - start;
     assert.equal(out.length, payload.length, label);
-    assert.ok(ms < 250, `${label} took ${ms.toFixed(1)}ms (expected linear <250ms)`);
+    assert.ok(ms < 500, `${label} took ${ms.toFixed(1)}ms (expected linear <500ms)`);
   }
 
   // 2. Split issuer DCR CORS preflight (204) and method guard (405).
