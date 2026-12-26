@@ -1,5 +1,9 @@
 # Paseo A1 MCP
 
+<p align="center">
+  <img src="assets/logo/A1-hybrid-bookman.svg" width="128" alt="A1 for Paseo 로고: 어두운 둥근 사각형 위의 크림색 A1과 빨간 Bookman 부제. 비공식 커뮤니티 표식이며 Paseo 공식 로고가 아님.">
+</p>
+
 [English](README.md) | 한국어
 
 Paseo A1 MCP는 **비공식, 에이전트 우선(agent-first) Paseo MCP 게이트웨이**다. Paseo 프로젝트와 무관하며 승인·보증을 받지 않았고, Paseo에 내장된 MCP 서버와도 별개다.

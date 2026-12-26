@@ -1,5 +1,9 @@
 # Paseo A1 MCP
 
+<p align="center">
+  <img src="assets/logo/A1-hybrid-bookman.svg" width="128" alt="A1 for Paseo logo: a cream A1 with a red Bookman subtitle on a dark rounded square. Unofficial community mark, not an official Paseo logo.">
+</p>
+
 English | [한국어](README.ko.md)
 
 Paseo A1 MCP is an **unofficial, agent-first MCP gateway for Paseo**. It is not affiliated with or endorsed by the Paseo project, and it is separate from the MCP server built into Paseo.
