@@ -75,11 +75,20 @@ async function fixture(t, cli = false) {
     writeFileSync(join(dir, 'issuer.json'), JSON.stringify(settings));
     writeFileSync(join(dir, 'owner.hash'), digest(password));
     const child = spawn(process.execPath, [resolve('bin/a1.js'), 'issuer', '--config-dir', dir], {
-      cwd: dir, stdio: ['ignore', 'ignore', 'pipe'],
+      cwd: dir, stdio: 'ignore',
     });
     stopAfter(t, child);
-    const [line] = await once(child.stderr, 'data', { signal: AbortSignal.timeout(15000) });
-    assert.match(String(line), /issuer listening on/);
+    // Node warnings can precede the listening message. Probe the public endpoint.
+    const deadline = Date.now() + 15000;
+    while (true) {
+      assert.equal(child.exitCode, null, 'issuer exited before serving JWKS');
+      const response = await fetch(base + '/.well-known/jwks.json', {
+        redirect: 'error', signal: AbortSignal.timeout(1000),
+      }).catch(() => null);
+      if (response?.ok && (await response.json()).keys.length) break;
+      assert.ok(Date.now() < deadline, 'issuer did not serve JWKS');
+      await new Promise((done) => setTimeout(done, 100));
+    }
   } else {
     const { app } = await createIssuer(settings, { dir, ownerHash: digest(password), now: () => clock.now });
     base = await listen(t, createServer(app));
