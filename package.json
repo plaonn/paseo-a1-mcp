@@ -1,6 +1,6 @@
 {
   "name": "paseo-a1-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Paseo A1 MCP: unofficial, agent-first OAuth gateway that gives AI assistants one MCP connector for several Paseo hosts",
   "repository": {
     "type": "git",
