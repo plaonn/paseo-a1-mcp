@@ -377,20 +377,29 @@ export async function createIssuer(
       const scopes = params.scopes?.length ? [...new Set(params.scopes)] : resource.scopes;
       if (!scopes.every((s) => resource.scopes.includes(s))) throw new InvalidScopeError('Unsupported scope');
       const actor = actorForRedirectUri(params.redirectUri);
-      const ticket = keep(
-        tickets,
-        {
-          client_id: client.client_id,
-          redirect_uri: params.redirectUri,
-          state,
-          code_challenge: params.codeChallenge,
-          actor,
-          resource: resource.uri,
-          scopes,
-          claimed_name: client.client_name,
-        },
-        TICKET_TTL_MS
-      );
+      let ticket;
+      try {
+        ticket = keep(
+          tickets,
+          {
+            client_id: client.client_id,
+            redirect_uri: params.redirectUri,
+            state,
+            code_challenge: params.codeChallenge,
+            actor,
+            resource: resource.uri,
+            scopes,
+            claimed_name: client.client_name,
+          },
+          TICKET_TTL_MS
+        );
+      } catch (err) {
+        if (actor === 'client') {
+          res.status(503).json({ error: 'temporarily_unavailable', error_description: 'Server busy' });
+          return;
+        }
+        throw err;
+      }
       res.setHeader('Referrer-Policy', 'strict-origin');
       res.setHeader('Content-Security-Policy', consentCspHeader(params.redirectUri));
       res.setHeader(
@@ -606,6 +615,12 @@ export async function createIssuer(
           return res.status(400).json({ error: 'invalid_scope', error_description: 'Unsupported scope' });
         }
       }
+      // Never allow a full pending-ticket table to trigger an SDK 302 redirect before owner consent.
+      const tNow = now();
+      for (const [k, v] of tickets) if (v.until <= tNow) tickets.delete(k);
+      if (tickets.size >= MAX_PENDING) {
+        return res.status(503).json({ error: 'temporarily_unavailable', error_description: 'Server busy' });
+      }
     }
 
     next();
@@ -614,10 +629,22 @@ export async function createIssuer(
   app.use('/authorize', authorizationHandler({ provider, ...(rateLimit !== undefined ? { rateLimit } : {}) }));
   app.use('/token', tokenHandler({ provider, ...(rateLimit !== undefined ? { rateLimit } : {}) }));
 
-  // Custom /register route: validates metadata BEFORE rate limiting so invalid requests
-  // never block recognized callbacks; recognized callbacks use reserved deterministic
-  // capacity; generic clients are per-IP rate-limited and evict only oldest unapproved slots.
-  app.all('/register', (req, res, next) => {
+  // Custom /register route: preserves CORS preflight (204, matching SDK register handler),
+  // validates metadata BEFORE rate limiting so invalid requests never block recognized
+  // callbacks; recognized callbacks stay stateless until /approve; generic clients are
+  // per-IP rate-limited and evict only oldest unapproved slots.
+  app.use('/register', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Methods', 'POST');
+      const reqHeaders = req.headers['access-control-request-headers'];
+      if (typeof reqHeaders === 'string' && reqHeaders.length <= 512 && !/[\r\n]/.test(reqHeaders)) {
+        res.setHeader('Access-Control-Allow-Headers', reqHeaders);
+      } else {
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      }
+      return res.status(204).end();
+    }
     if (req.method !== 'POST') {
       return res.status(405).set('Allow', 'POST').json({ error: 'invalid_request', error_description: 'Method not allowed' });
     }
@@ -756,12 +783,17 @@ export async function createIssuer(
     res.redirect(303, appendRedirectParams(info.redirect_uri, { code, state: info.state, iss: origin }));
   });
 
-  // Malformed JSON error handler for /register (fail closed as 400 invalid_client_metadata).
-  app.use((err, _req, res, next) => {
-    if (err?.type === 'entity.parse.failed' || err?.status === 400) {
-      return res.status(400).json({ error: 'invalid_client_metadata', error_description: 'Malformed JSON body' });
+  // Safe error handler: return clean JSON without leaking stack traces or filesystem paths.
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      return res.status(413).json({ error: 'invalid_request', error_description: 'Request body too large' });
     }
-    next(err);
+    if (err?.type === 'entity.parse.failed' || err?.status === 400) {
+      const code = req.path === '/register' ? 'invalid_client_metadata' : 'invalid_request';
+      return res.status(400).json({ error: code, error_description: 'Malformed request body' });
+    }
+    return res.status(500).json({ error: 'server_error', error_description: 'Internal server error' });
   });
   app.use((req, res) => res.status(404).json({ error: 'not_found' }));
   return { app, settings, metadata, jwk: key.jwk };

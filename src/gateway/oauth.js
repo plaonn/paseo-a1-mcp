@@ -337,9 +337,15 @@ export function oauth(
 
     if (url.pathname === '/register') {
       const t = now();
+      let rawBody;
+      try {
+        rawBody = await body(req, 16384);
+      } catch {
+        return json(413, { error: 'invalid_request' });
+      }
       let meta;
       try {
-        meta = JSON.parse(await body(req, 16384));
+        meta = JSON.parse(rawBody);
       } catch {
         return deny('invalid_client_metadata');
       }
@@ -401,7 +407,13 @@ export function oauth(
       });
     }
 
-    const formParams = new URLSearchParams(await body(req, 16384));
+    let formRaw;
+    try {
+      formRaw = await body(req, 16384);
+    } catch {
+      return json(413, { error: 'invalid_request' });
+    }
+    const formParams = new URLSearchParams(formRaw);
     if (hasDuplicateParams(formParams)) return deny();
     const p = Object.fromEntries(formParams);
 

@@ -12,6 +12,7 @@ import { oauth, digest } from '../src/gateway/oauth.js';
 import {
   APPROVED_CLIENT_TTL_MS,
   MAX_CLIENTS,
+  MAX_PENDING,
   UNAPPROVED_CLIENT_TTL_MS,
   isConnectionId,
 } from '../src/gateway/oauth-policy.js';
@@ -1242,7 +1243,30 @@ test('actual entry points E2E: bin/a1.js issuer + bin/a1.js gateway (split mode)
   ).json();
   assert.equal(proj.result.structuredContent.projects[0].id, PROJECT);
 
-  // Also verify live bin/a1.js issuer rejects pre-consent open redirect and accepts exact loopback DCR.
+  // Also verify live bin/a1.js issuer: CORS preflight (204), safe 413 without paths, pre-consent open redirect blocked, and exact loopback DCR.
+  const preflight = await fetch(`${localIssuerOrigin}/register`, {
+    method: 'OPTIONS',
+    headers: { origin: 'https://web-client.example', 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), '*');
+  const tooLargeIssuer = await fetch(`${localIssuerOrigin}/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ redirect_uris: [loopbackUri], pad: 'x'.repeat(20_000) }),
+  });
+  assert.equal(tooLargeIssuer.status, 413);
+  const tooLargeIssuerBody = await tooLargeIssuer.text();
+  assert.ok(!tooLargeIssuerBody.includes('node_modules') && !tooLargeIssuerBody.includes('/Users/') && !tooLargeIssuerBody.includes('PayloadTooLargeError'));
+
+  const tooLargeGw = await fetch(`${gwBase}/register`, {
+    method: 'POST',
+    body: JSON.stringify({ redirect_uris: [loopbackUri], pad: 'x'.repeat(20_000) }),
+  });
+  assert.equal(tooLargeGw.status, 413);
+  const tooLargeGwBody = await tooLargeGw.text();
+  assert.ok(!tooLargeGwBody.includes('node_modules') && !tooLargeGwBody.includes('/Users/'));
+
   const issReg = await (
     await fetch(`${localIssuerOrigin}/register`, {
       method: 'POST',
@@ -1267,4 +1291,109 @@ test('actual entry points E2E: bin/a1.js issuer + bin/a1.js gateway (split mode)
   );
   assert.equal(badAuth.status, 400);
   assert.equal(badAuth.headers.get('location'), null);
+});
+
+test('re-audit regressions: all 9 key-value redaction cases, linear JWT scanner stress, split CORS 204, pending-full generic 503 (no 302), and safe 413', async (t) => {
+  // 1. All 9 formerly-masked key-value cases + existing mask preservation.
+  const secret = 'SecretValue_987654';
+  const kvCases = [
+    ['value after LF', `token:\n${secret}`],
+    ['value after LF + indent', `password=\n  ${secret}`],
+    ['LF before =', `token\n=${secret}`],
+    ['LF before :', `api_key\n: ${secret}`],
+    ['CRLF around :', `token\r\n:\r\n${secret}`],
+    ['NBSP around =', `token\u00a0=\u00a0${secret}`],
+    ['>64-char key suffix -API-KEY', `${'k'.repeat(80)}-API-KEY=${secret}`],
+    ['>64-char key suffix _refresh_token', `${'k'.repeat(80)}_refresh_token: "${secret}"`],
+    ['X-Authorization', `X-Authorization: ${secret}`],
+    ['Proxy-Authorization', `Proxy-Authorization: ${secret}`],
+    ['http-Authorization', `http-Authorization=${secret}`],
+    ['prefixed code_verifier', `pkce_code_verifier=${secret}`],
+    ['hyphen prefixed code_verifier', `oauth-code_verifier: ${secret}`],
+  ];
+  for (const [name, input] of kvCases) {
+    const out = redact(input);
+    assert.ok(!out.includes(secret), `must redact ${name}; got: ${out}`);
+    assert.ok(out.includes('[redacted]'), `expected [redacted] for ${name}`);
+  }
+
+  // Preserve existing JWT, Bearer, and token-boundary behaviors.
+  assert.equal(redact('Authorization: Bearer eyJaaaaaaaa.bbbbbbbb.cccccccc'), 'Authorization: Bearer [redacted-jwt]');
+  assert.equal(redact('prefix-eyJaaaaaaaa.bbbbbbbb.cccccccc-'), 'prefix-[redacted-jwt]-');
+  assert.equal(redact('notboundaryeyJaaaaaaaa.bbbbbbbb.cccccccc'), 'notboundaryeyJaaaaaaaa.bbbbbbbb.cccccccc');
+  assert.equal(redact('Authorization: Bearer opaqueToken1234567890'), 'Authorization: Bearer [redacted]');
+
+  // Linear stress guard with tight timeout (catches quadratic eyJaaaaa- and key-run regressions).
+  for (const [label, payload] of [
+    ['225KB eyJaaaaa-', 'eyJaaaaa-'.repeat(25_000)],
+    ['260KB aaaaaaaaaaaa.', 'aaaaaaaaaaaa.'.repeat(20_000)],
+    ['256KB random key chars', Array.from({ length: 262_144 }, (_, i) => 'abcdefghijklmnopqrstuvwxyz0123456789_-'[(i * 31 + 7) % 38]).join('')],
+  ]) {
+    const start = performance.now();
+    const out = redact(payload);
+    const ms = performance.now() - start;
+    assert.equal(out.length, payload.length, label);
+    assert.ok(ms < 250, `${label} took ${ms.toFixed(1)}ms (expected linear <250ms)`);
+  }
+
+  // 2. Split issuer DCR CORS preflight (204) and method guard (405).
+  const sp = await startSplit(t, { rateLimit: false });
+  const opt = await sp.ic('/register', {
+    method: 'OPTIONS',
+    headers: { origin: 'https://browser-client.example', 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type' },
+  });
+  assert.equal(opt.status, 204);
+  assert.equal(opt.headers.get('access-control-allow-origin'), '*');
+  assert.equal(opt.headers.get('access-control-allow-methods'), 'POST');
+  assert.equal((await sp.ic('/register', { method: 'GET' })).status, 405);
+
+  // 3. Safe 413 handler on split issuer (/register, /approve, /authorize POST) and direct gateway with zero internal paths.
+  const oversizeJson = JSON.stringify({ redirect_uris: ['https://big.example/cb'], pad: 'a'.repeat(20_000) });
+  const r413Reg = await sp.ic('/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: oversizeJson });
+  assert.equal(r413Reg.status, 413);
+  const b413Reg = await r413Reg.text();
+  assert.equal(JSON.parse(b413Reg).error, 'invalid_request');
+  assert.ok(!b413Reg.includes('/Users/') && !b413Reg.includes('node_modules') && !b413Reg.includes('PayloadTooLargeError'));
+
+  const r413App = await sp.ic('/approve', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'ticket=' + 'x'.repeat(20_000),
+  });
+  assert.equal(r413App.status, 413);
+  const b413App = await r413App.text();
+  assert.ok(!b413App.includes('/Users/') && !b413App.includes('node_modules'));
+
+  const gw = await startBuiltIn(t);
+  const gw413 = await gw.call('/register', { method: 'POST', body: oversizeJson });
+  assert.equal(gw413.status, 413);
+  assert.equal((await gw413.json()).error, 'invalid_request');
+
+  // 4. Generic client gets direct 503 (NEVER 302 open redirect) even when pending tickets table is full.
+  const genUri = 'https://busy-target.example/cb';
+  const { client_id } = await (
+    await sp.ic('/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [genUri] }),
+    })
+  ).json();
+  const makeAuthQuery = (i) =>
+    '/authorize?' +
+    new URLSearchParams({
+      response_type: 'code',
+      client_id,
+      redirect_uri: genUri,
+      code_challenge: digest('v'.repeat(44)),
+      code_challenge_method: 'S256',
+      state: 'st-' + i,
+      resource: RESOURCE_A1,
+    });
+  for (let i = 0; i < MAX_PENDING; i++) {
+    const res = await sp.ic(makeAuthQuery(i));
+    assert.equal(res.status, 200, `pending ticket #${i}`);
+  }
+  const overflow = await sp.ic(makeAuthQuery(MAX_PENDING));
+  assert.equal(overflow.status, 503, 'full pending table for generic client must return direct 503');
+  assert.equal(overflow.headers.get('location'), null, 'must never 302 redirect before owner consent');
 });
