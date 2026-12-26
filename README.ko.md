@@ -13,6 +13,7 @@ Paseo A1 MCP는 **비공식, 에이전트 우선(agent-first) Paseo MCP 게이�
 - 하나의 HTTPS 엔드포인트와 소유자가 승인한 OAuth 2.1 연결(DCR, PKCE S256)로 Paseo 데몬을 다룬다. 각 도구는 호스트를 가리키는 `target`을 받는다.
 - `create_task`, `send_followup`으로 작업을 넘긴다. 재시도는 `request_id`로 멱등이며 전달 성공과 작업 성공을 구분해 보고한다.
 - 정확한 턴 추적: `watch_turn`, `get_watch`, `get_turn`, 그리고 OpenAI actor용 웹훅 이벤트. 해당 턴의 실시간 완료를 관찰했을 때만 `completed`이고, 그렇지 않으면 `unknown`이다. [턴 결과 복구 한계](docs/turn-receipt.md)를 본다.
+- Paseo가 이미 workspace에서 추적하는 PR·CI 상태 조회(`get_change_request`)와, OpenAI actor가 명시적으로 opt-in하는 `paseo.change_request.<target>` 이벤트. 별도 forge 폴러는 없다. [범위와 한계](docs/gateway.md#pull-request-and-ci-state)를 본다.
 - 프로젝트·워크스페이스·스레드·모델·프로필·사용량 조회, 터미널과 워크스페이스 스크립트 제어, 권한 응답.
 - 선택 사항인 별도 OAuth 발급 서버: 로그인은 작은 공개 호스트에서 처리하고, 각 게이트웨이는 대상이 고정된 단기 토큰을 검증만 한다([분리 배포](docs/split-issuer.md)).
 - 선택 사항인 두 번째 기기: 다른 호스트의 워커를 mTLS로 연결할 수 있다([설치와 설정](docs/install.md#optional-worker-on-a-second-machine)).

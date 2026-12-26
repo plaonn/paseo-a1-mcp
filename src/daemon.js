@@ -264,6 +264,49 @@ export class Daemon {
     return observation;
   }
 
+  /**
+   * The daemon's own descriptor of one exact workspace, including the pull request it
+   * already tracks. A cached read: it asks no forge. null when not listed.
+   */
+  async workspaceSnapshot(workspaceId) {
+    const w = await this.#read('workspace lookup', (c) => c.workspaces.ref(workspaceId).refresh());
+    return w?.id === workspaceId ? w : null;
+  }
+
+  /**
+   * Holds the daemon's native workspace-directory subscription, which is what keeps it
+   * refreshing tracked pull requests while no app is connected. Pushed updates are not read.
+   */
+  async holdWorkspaceTracking(workspaceId) {
+    const client = await this.ensure();
+    const sub = client.raw.observeWorkspaces({ filter: { query: workspaceId }, page: { limit: 1 } });
+    const hold = { client, failed: false, release: () => Promise.resolve(sub.release()).catch(() => {}) };
+    sub.subscribe({ snapshot() {}, update() {}, error() { hold.failed = true; } });
+    try {
+      await withTimeout(sub.ready, this.config.readTimeoutMs, 'workspace subscription');
+    } catch {
+      void hold.release();
+      throw new DaemonError('rpc', 'workspace subscription failed');
+    }
+    return hold;
+  }
+
+  /**
+   * Which agents of this workspace hold Paseo's own change-request watch on this URL (Paseo
+   * wakes those itself). Read-only. A watch held by an agent elsewhere is not seen.
+   */
+  async nativeChangeRequestWatchers(workspaceId, url) {
+    const { agents, truncated } = await this.listWorkspaceAgents(workspaceId);
+    const wanted = `daemon:change-request-watch:${url}`.toLowerCase();
+    const found = [];
+    for (const agent of agents.slice(0, 20)) {
+      const items = await this.#read('background work read', (c) => c.raw.listAgentBackgroundWork(agent.id));
+      if (items.some((item) => item.id.toLowerCase() === wanted)) found.push(agent.id);
+    }
+    if (found.length) return { state: 'present', agentIds: found };
+    return { state: truncated || agents.length > 20 ? 'unknown' : 'none', agentIds: [] };
+  }
+
   /** Agents on the daemon (optionally filtered by workspaceId and archived state). */
   async listAgents({ workspaceId, includeArchived = false } = {}) {
     const out = [];

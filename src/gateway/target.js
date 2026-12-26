@@ -8,6 +8,7 @@ import { Completion, TURN_FINISHED_EVENT, WATCH, turnEventId } from '../completi
 import { Attention, ATTENTION_EVENT, eventIdFor } from '../attention/core.js';
 import { ThreadWatch, THREAD_EVENT, THREAD_WATCH, threadTurnEventId, threadQuestionEventId } from '../thread-watch/core.js';
 import { UsageLookup } from '../usage/core.js';
+import { ChangeRequestWatch, CHANGE_REQUEST_EVENT } from '../change-request/core.js';
 import { digest } from './oauth.js';
 import {
   canonicalizeJson,
@@ -47,7 +48,7 @@ export function configureTargets(local, remote = []) {
 }
 export const targetNames = () => [...Object.keys(ports), ...remotes];
 export const actors = ['dots', 'claude'];
-export const topics = [TURN_FINISHED_EVENT, ATTENTION_EVENT, THREAD_EVENT];
+export const topics = [TURN_FINISHED_EVENT, ATTENTION_EVENT, THREAD_EVENT, CHANGE_REQUEST_EVENT];
 export const MONITOR_TTL_MS = 7 * 24 * 3600_000;
 
 export const event = (target, topic) => ({
@@ -132,8 +133,14 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
     { enabled: true, named: true, maxConcurrency: 2, timeoutMs: 10000, maxAgeMs: 900000, hostCacheBinary },
     { daemon }
   );
+  const changeRequests = new ChangeRequestWatch(
+    { ...shared, stateDir: join(base, 'change-requests') },
+    { ...eventDeps, verify: () => verified(daemon, server) }
+  );
   const creation = new Store(join(base, 'create.json'));
-  const subscriptions = [completion, attention, threadWatch];
+  const subscriptions = [completion, attention, threadWatch, changeRequests];
+  // Its events are about pull requests, never a turn or question another topic could repeat.
+  changeRequests.eventIdsFor = () => [];
   threadWatch.eventIdsFor = (_, agent, [kind, id]) => [
     kind === 'turn' ? threadTurnEventId(agent, id) : threadQuestionEventId(agent, id),
   ];
@@ -215,6 +222,17 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
     return ticking ??= poll().finally(() => { ticking = null; });
   }
   async function poll() {
+    // Independent of thread monitoring, and its failure must not stop the turn monitors.
+    let changeRequestErr = null;
+    try {
+      if (await changeRequests.hasWork()) await changeRequests.tick();
+    } catch (e) {
+      changeRequestErr = e;
+    }
+    await pollThreads();
+    if (changeRequestErr) throw changeRequestErr;
+  }
+  async function pollThreads() {
     const tracked = await restore();
     for (const [id, expiry] of tracked) if (expiry <= now()) tracked.delete(id);
     const ids = [...tracked.keys()];
@@ -337,6 +355,10 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
       // Intentionally runs before client(): only mutates local watch state and releases local observer
       // so users can still unwatch threads whose agent was deleted or whose daemon is unreachable.
       return threadWatch.unwatchThread(a);
+    }
+    if (method === 'unwatch_change_request') {
+      if (actor !== 'dots') fail('disabled', 'pull request watching is only available for event-enabled actors');
+      return changeRequests.unwatch(a);
     }
     if (method === 'create_task') {
       const hasProject = Boolean(a.project_id);
@@ -517,6 +539,11 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
       return dispatchCreated(a, creation.get(a.request_id));
     }
     const c = await client();
+    if (method === 'get_change_request') return changeRequests.get(a);
+    if (method === 'watch_change_request') {
+      if (actor !== 'dots') fail('disabled', 'pull request watching is only available for event-enabled actors');
+      return changeRequests.watch(a);
+    }
     if (method === 'get_usage_pools') return usage.lookup();
     if (method === 'list_projects') {
       const projects = (await c.projects.list()).projects;
@@ -779,8 +806,9 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
     await ticking?.catch(() => {});
     await completion.close();
     await threadWatch.close();
+    await changeRequests.close();
   }
-  return { run, tick, close, completion, attention, threadWatch };
+  return { run, tick, close, completion, attention, threadWatch, changeRequests };
 }
 function receipt(r) {
   return {
