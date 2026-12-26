@@ -40,7 +40,8 @@ for (const [actor, redirect_uri] of [
     assert.equal((await call('/mcp')).status, 401);
     const reg = (uri) =>
       call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [uri] }) });
-    assert.equal((await reg(redirect_uri + '.evil')).status, 400);
+    for (const bad of ['http://evil.example/cb', 'http://localhost/cb', 'cursor://cb', 'https://*.example/cb'])
+      assert.equal((await reg(bad)).status, 400);
     const { client_id } = await (await reg(redirect_uri)).json();
     const code_verifier = 'a'.repeat(44);
     const auth = () =>

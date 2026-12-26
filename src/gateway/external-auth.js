@@ -1,6 +1,11 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createLocalJWKSet, errors as joseErrors, jwtVerify } from 'jose';
+import {
+  isValidCallerIdentity,
+  isValidLabelColorClaim,
+  isValidLabelNameClaim,
+} from './oauth-policy.js';
 
 // Resource-server side of a split deployment. The gateway no longer issues
 // tokens: a separate authorization server (the issuer) signs short-lived JWT
@@ -133,10 +138,25 @@ export function externalAuth(settings, { cacheDir, fetchImpl = fetch, now = Date
     }
     const { payload } = result;
     if (typeof payload.aud !== 'string') throw Error('aud must be a single resource');
-    if (typeof payload.client_id !== 'string' || !['dots', 'claude'].includes(payload.actor)) throw Error('claims');
+    if (typeof payload.client_id !== 'string' || !payload.client_id || payload.client_id.length > 128)
+      throw Error('claims');
+    const connectionId = payload.connection_id;
+    if (!isValidCallerIdentity({ actor: payload.actor, connectionId })) throw Error('claims');
+    if (payload.connection_name !== undefined && !isValidLabelNameClaim(payload.connection_name))
+      throw Error('claims');
+    if (payload.connection_color !== undefined && !isValidLabelColorClaim(payload.connection_color))
+      throw Error('claims');
     if (typeof payload.scope !== 'string') throw Error('scope');
     const scopes = payload.scope.split(' ').filter((s) => Object.values(scopeNames).includes(s));
-    return { actor: payload.actor, scopes, clientId: payload.client_id, resource: payload.aud };
+    return {
+      actor: payload.actor,
+      scopes,
+      clientId: payload.client_id,
+      resource: payload.aud,
+      ...(connectionId ? { connectionId } : {}),
+      ...(payload.connection_name ? { connectionName: payload.connection_name } : {}),
+      ...(payload.connection_color ? { connectionColor: payload.connection_color } : {}),
+    };
   }
 
   // Express-free handler with the same shape as oauth(): returns the caller
