@@ -1325,6 +1325,10 @@ test('re-audit regressions: all 9 key-value redaction cases, linear JWT scanner 
   assert.equal(redact('prefix-eyJaaaaaaaa.bbbbbbbb.cccccccc-'), 'prefix-[redacted-jwt]-');
   assert.equal(redact('notboundaryeyJaaaaaaaa.bbbbbbbb.cccccccc'), 'notboundaryeyJaaaaaaaa.bbbbbbbb.cccccccc');
   assert.equal(redact('Authorization: Bearer opaqueToken1234567890'), 'Authorization: Bearer [redacted]');
+  assert.equal(redact('password=token=abc'), 'password=[redacted]');
+  assert.equal(redact('password=secret:1234'), 'password=[redacted]');
+  assert.equal(redact('password=token=secretvalue123'), 'password=[redacted]');
+  assert.equal(redact('api_key: "password=12345"'), 'api_key: "[redacted]"');
 
   // Differential synthetic corpus against exact base (v0.6.0 / 9e9a86b) redaction rules:
   // Every secret masked by base MUST remain masked, plus adjacent/nested/empty sensitive keys,
@@ -1351,7 +1355,22 @@ test('re-audit regressions: all 9 key-value redaction cases, linear JWT scanner 
     ['quoted amp password', '"password": "p1&p2&p3!"', ['p1&p2&p3!']],
     ['query string with secret', 'https://example.com/cb?foo=1&token=tokSecret123&bar=2', ['tokSecret123']],
     ['query string refresh_token', 'https://example.com/cb?foo=1&refresh_token=refSecret123&bar=2', ['refSecret123']],
-    // Adjacent / nested / empty sensitive keys across lines
+    // Secret values that themselves start with key-like text (must mask ENTIRE value, matching base!)
+    ['value starts with token= (short tail)', 'password=token=abc', ['token=abc', 'abc']],
+    ['value starts with secret: (short tail)', 'password=secret:1234', ['secret:1234', '1234']],
+    ['value starts with token= (long tail)', 'password=token=secretvalue123', ['token=', 'secretvalue123']],
+    ['quoted value starts with password=', 'api_key: "password=12345"', ['password=12345', '12345']],
+    ['same-line value starts with password=', 'token: password=abcde', ['password=abcde', 'abcde']],
+    ['same-line value starts with secret:', 'password: secret:123456', ['secret:', '123456']],
+    ['quoted literal key-colon value', 'token: "secret:"', ['secret:']],
+    ['unquoted trailing-colon secret at EOF', 'password=secret:', ['secret:']],
+    ['unquoted trailing-colon secret before short word', 'password=secret: hi', ['secret:']],
+    ['next-line contiguous short-tail value', 'token:\npassword=abc', ['password=abc']],
+    // Adjacent / nested / empty sensitive keys across lines or explicit boundaries
+    ['same-line space-separated nested secret', 'token: secret: realSecret123456', ['realSecret123456']],
+    ['same-line quoted-value inner key', 'token: secret="realSecret123456"', ['realSecret123456']],
+    ['same-line brace nested secret', 'token: {secret: realSecret123456}', ['realSecret123456']],
+    ['same-line quoted nested key', 'token: "secret": "realSecret123456"', ['realSecret123456']],
     ['empty YAML outer + nested secret', 'token:\n  secret: realSecret123456', ['realSecret123456']],
     ['empty outer + next-line password', 'secret:\npassword: realSecret123456', ['realSecret123456']],
     ['chained empty sensitive keys', 'api_key:\n  token:\n    password: ab&cd1234', ['ab&cd1234', 'cd1234']],
