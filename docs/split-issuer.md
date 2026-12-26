@@ -12,7 +12,7 @@ ChatGPT / Claude ──OAuth──▶ issuer (public HTTPS: authorize, token, re
                                      verifies iss, aud, exp, scope on every request
 ```
 
-- The issuer never talks to a Paseo daemon. It checks the owner password against `owner.hash` and signs tokens.
+- The issuer never talks to a Paseo daemon. It checks the owner password against `owner.hash` by default.
 - Every token is bound to one **resource** (the RFC 8707 `resource` parameter, which becomes the token's `aud`) and to
   scopes. One issuer can serve several resource servers; a token for one is rejected at the others.
 - The gateway trusts only the configured issuer. It fetches the issuer's public keys (JWKS) over HTTPS, keeps the last
@@ -43,6 +43,31 @@ Existing `clients.json` and `refresh.json` entries continue working without migr
 
 If `resources` has more than one entry, a client must name the one it wants with the `resource` parameter; a request
 without it fails with `invalid_target`.
+
+### Optional Google sign-in for selected resources
+
+Set `"owner_auth": "google"` on each resource that requires Google. Other resources use
+`"owner_auth": "password"` by default. Keep `owner.hash` in place. Add this top-level member
+to the private issuer configuration, substituting the account and proxy settings locally.
+
+```json
+"google_owner": {
+  "email": "owner@example.com",
+  "check_url": "http://127.0.0.1:4180/oauth2/auth",
+  "cookie_name": "__Host-example"
+}
+```
+
+Route `/oauth2/*` on the issuer's HTTPS origin to a trusted Google oauth2-proxy on the same host.
+Configure it to verify the account, set the matching Secure, HttpOnly, host-only cookie on `/`,
+and return `X-Auth-Request-Email` on its loopback auth endpoint. Keep proxy credentials outside
+the issuer. The issuer checks the cookie with that endpoint on both consent display and approval.
+The browser must return to the same request. A password cannot approve a Google resource.
+
+Keep the same issuer origin, resource URIs, owner policies and private state directory across
+upgrades. A changed authentication method or Google owner requires fresh consent for affected
+grants. Already issued access tokens remain valid until expiry. Restart any pending consent
+flows after an issuer restart.
 
 ## 2. Configure the gateway
 
