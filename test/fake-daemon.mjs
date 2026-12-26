@@ -27,6 +27,8 @@ export class FakeDaemon {
     this.agents = []; // agent snapshots
     this.workspaces = []; // workspace descriptors
     this.workspaceSubscriptions = new Map(); // subscriptionId -> socket
+    this.workspaceQueries = new Map(); // subscriptionId -> filter.query
+    this.stalled = new Set(); // message types that are never answered
     this.backgroundWork = {}; // agentId -> background work items
     this.projects = []; // project descriptors
     this.labelCatalog = []; // [{ name, color }]
@@ -92,6 +94,16 @@ export class FakeDaemon {
 
   dropConnections() { for (const ws of this.sockets) ws.terminate(); }
 
+  /** What the daemon sends subscribers when a descriptor changes or is removed. */
+  pushWorkspace(id) {
+    const workspace = this.workspaces.find((w) => w.id === id);
+    for (const [subscriptionId, ws] of this.workspaceSubscriptions) {
+      const query = this.workspaceQueries.get(subscriptionId);
+      if (ws.readyState !== 1 || (query && !id.includes(query))) continue;
+      this.#send(ws, { type: 'workspace_update', payload: workspace ? { kind: 'upsert', workspace, subscriptionId } : { kind: 'remove', id, subscriptionId } });
+    }
+  }
+
   stream(agentId, event) {
     let n = 0;
     for (const [ws, subs] of this.watchers) {
@@ -123,6 +135,7 @@ export class FakeDaemon {
     const m = f.message;
     if (!m) return;
     this.frames.push(m);
+    if (this.stalled.has(m.type)) return;
     const rid = m.requestId;
     const reply = (type, payload) => this.#send(ws, { type, payload: { requestId: rid, ...payload } });
     switch (m.type) {
@@ -293,11 +306,15 @@ export class FakeDaemon {
       case 'fetch_workspaces_request': {
         let list = [...this.workspaces];
         if (m.filter?.projectId) list = list.filter((w) => w.projectId === m.filter.projectId);
+        if (m.filter?.query) list = list.filter((w) => w.id.includes(m.filter.query));
         const limit = m.page?.limit ?? 200;
         const start = m.page?.cursor ? Number(m.page.cursor) : 0;
         const hasMore = start + limit < list.length;
         const subscriptionId = m.subscribe ? `ws-${rid}` : null;
-        if (subscriptionId) this.workspaceSubscriptions.set(subscriptionId, ws);
+        if (subscriptionId) {
+          this.workspaceSubscriptions.set(subscriptionId, ws);
+          this.workspaceQueries.set(subscriptionId, m.filter?.query);
+        }
         return reply('fetch_workspaces_response', {
           entries: list.slice(start, start + limit),
           emptyProjects: [],

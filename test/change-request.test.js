@@ -38,7 +38,7 @@ const workspace = (id = WS, githubRuntime = runtime(pullRequest())) => ({
   projectKind: 'git', workspaceKind: 'worktree', name: 'w', status: 'done', activityAt: null, githubRuntime,
 });
 
-async function setup(t) {
+async function setup(t, env = {}) {
   const fake = await new FakeDaemon().start();
   fake.features.agentBackgroundWork = true;
   fake.agents = [agentSnapshot(AGENT, WS, 'idle')];
@@ -49,11 +49,12 @@ async function setup(t) {
   rx.post = async (req) => {
     const body = JSON.parse(req.body);
     rx.posts.push({ ...req, json: body });
+    if (body.type !== 'verification') await rx.gate?.(body);
     assert.equal(req.headers['webhook-signature'], sign(SECRET, req.headers['webhook-id'], req.headers['webhook-timestamp'], req.body));
     return body.type === 'verification' ? { status: 200, body: JSON.stringify({ challenge: body.challenge }) } : { status: rx.status, body: '' };
   };
   const makeDaemon = () => {
-    const d = new Daemon(loadConfig({ PASEO_BRIDGE_DAEMON_URL: fake.url, PASEO_BRIDGE_CONNECT_TIMEOUT_MS: '2000' }));
+    const d = new Daemon(loadConfig({ PASEO_BRIDGE_DAEMON_URL: fake.url, PASEO_BRIDGE_CONNECT_TIMEOUT_MS: '2000', ...env }));
     const ensure = d.ensure.bind(d);
     d.ensure = async () => {
       const c = await ensure();
@@ -79,7 +80,7 @@ async function setup(t) {
   const call = async (name, args = {}) => (await surface('dots', dispatch).tools.find((x) => x.name === name)
     .handler({ target: 'alpha', ...args })).structuredContent;
   return {
-    fake, rx, clock, call,
+    fake, rx, clock, call, dispatch,
     get service() { return service; },
     events: () => rx.posts.filter((p) => !p.json.type).map((p) => p.json),
     subscribe: () => surface('dots', dispatch).events.subscribe({
@@ -87,10 +88,24 @@ async function setup(t) {
       delivery: { mode: 'webhook', url: `https://${HOST}/cb`, secret: SECRET }, cursor: null,
     }),
     watch: (args) => call('watch_change_request', { workspace_id: WS, repo: 'acme/widget', number: 7, ...args }),
-    set: (pr, over) => { fake.workspaces[0].githubRuntime = runtime(pr, over); },
+    get daemon() { return daemon; },
+    // A change as the daemon reports it: cache updated, then pushed to subscribers.
+    set: (pr, over) => {
+      fake.workspaces[0].githubRuntime = runtime(pr, over);
+      fake.pushWorkspace(WS);
+    },
+    // Everything the daemon sent so far has been received and processed.
+    settle: async () => {
+      await daemon.listAgents();
+      await service.changeRequests.idle();
+    },
     tick: async () => {
       clock.t += 5000;
+      await daemon.listAgents();
       await service.tick();
+      await service.changeRequests.idle();
+      await daemon.listAgents();
+      await service.changeRequests.idle();
     },
     async restart() {
       await service.close();
@@ -102,6 +117,14 @@ async function setup(t) {
 }
 
 const subscriptions = (fake) => fake.workspaceSubscriptions.size;
+const reads = (fake) => fake.frames.filter((f) => f.type === 'fetch_workspaces_request' && !f.subscribe).length;
+const until = async (what, predicate, ms = 3000) => {
+  const deadline = Date.now() + ms;
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
 
 test('get_change_request returns only the minimal cached view of the named workspace', async (t) => {
   const s = await setup(t);
@@ -191,6 +214,7 @@ test('events: no replay or pending noise, one per result, rerun repeats, stale r
   s.set(pullRequest(), { error: { message: 'timeout' } });
   await s.tick();
   delete s.fake.workspaces[0].githubRuntime;
+  s.fake.pushWorkspace(WS);
   await s.tick();
   s.set(failing);
   await s.tick();
@@ -252,7 +276,7 @@ test('merge ends the watch and releases the daemon subscription', async (t) => {
 test('tracking loss says nothing about the replacement; a brief absence is tolerated', async (t) => {
   for (const [reason, lose] of [
     ['pull_request_changed', (s) => s.set(pullRequest({ number: 99, url: 'https://github.com/acme/private/pull/99', repoName: 'private' }))],
-    ['workspace_unavailable', (s) => { s.fake.workspaces = []; }],
+    ['workspace_unavailable', (s) => { s.fake.workspaces = []; s.fake.pushWorkspace(WS); }],
     ['pull_request_not_tracked', (s) => s.set(null)],
   ]) {
     await t.test(reason, async (t) => {
@@ -269,7 +293,7 @@ test('tracking loss says nothing about the replacement; a brief absence is toler
       await s.tick();
       assert.equal(s.events().length, 1);
       assert.deepEqual([s.events()[0].data.kind, s.events()[0].data.reason, s.events()[0].data.number], ['tracking_lost', reason, 7]);
-      assert.doesNotMatch(JSON.stringify(s.events()), /99|private/);
+      assert.doesNotMatch(JSON.stringify(s.events().map((e) => e.data)), /99|private/);
       assert.equal(subscriptions(s.fake), 0);
     });
   }
@@ -330,4 +354,181 @@ test('an older worker is reported as unsupported', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a pushed update is enough: no tick, and no cached read after registration', async (t) => {
+  const s = await setup(t);
+  await s.subscribe();
+  await s.watch();
+  await s.settle();
+  const before = reads(s.fake);
+  for (let i = 0; i < 30; i++) await s.tick();
+  assert.equal(reads(s.fake), before, 'ticks never poll a workspace the daemon pushes for');
+  s.fake.workspaces[0].status = 'running';
+  s.fake.pushWorkspace(WS);
+  await s.daemon.listAgents();
+  assert.equal(s.service.changeRequests.running.size, 0, 'an update that leaves the pull request alone is no work');
+
+  s.set(pullRequest({ checks: [check('unit', 'success')] }));
+  await until('the pushed result', () => s.events().length === 1);
+  assert.equal(reads(s.fake), before);
+  assert.equal(subscriptions(s.fake), 1);
+
+  // Re-registering judges what it read, so a change nobody pushed is not dropped.
+  s.fake.workspaces[0].githubRuntime = runtime(pullRequest({ head: HEAD_B, checks: [check('unit', 'failure', 2)] }));
+  await s.watch();
+  await until('the result seen while re-registering', () => s.events().length === 2);
+});
+
+test('a reconnect snapshot carries a change that was never pushed', async (t) => {
+  const s = await setup(t);
+  await s.subscribe();
+  await s.watch();
+  await s.settle();
+  const before = reads(s.fake);
+  // Changed while disconnected: only the resubscription snapshot can say so.
+  s.fake.workspaces[0].githubRuntime = runtime(pullRequest({ head: HEAD_B, checks: [check('unit', 'failure', 2)] }));
+  s.fake.dropConnections();
+  await until('the snapshot after reconnect', () => s.events().length === 1, 5000);
+  assert.equal(s.events()[0].data.headSha, HEAD_B);
+  assert.equal(reads(s.fake), before);
+  assert.equal(subscriptions(s.fake), 1);
+});
+
+test('a workspace the daemon pushes nothing for is read from cache, slowly', async (t) => {
+  for (const over of [{ background: true }, { workspaceKind: 'directory' }]) {
+    const s = await setup(t);
+    Object.assign(s.fake.workspaces[0], over);
+    await s.subscribe();
+    assert.deepEqual((await s.watch()).limitations, ['daemon_cache_without_refresh_time', 'background_or_directory_workspace_may_not_be_refreshed']);
+    await s.settle();
+    const before = reads(s.fake);
+    s.fake.workspaces[0].githubRuntime = runtime(pullRequest({ checks: [check('unit', 'success')] })); // no push
+    await s.tick();
+    assert.equal(s.events().length, 0);
+    assert.equal(reads(s.fake), before);
+    for (let i = 0; i < CHANGE_REQUEST_WATCH.fallbackReadMs / 5000; i++) await s.tick();
+    assert.equal(s.events().length, 1);
+    assert.equal(reads(s.fake), before + 1);
+  }
+});
+
+test('an unknown head or stale data never yields a pull request result', async (t) => {
+  const s = await setup(t);
+  await s.subscribe();
+  s.set(pullRequest({ head: null }));
+  assert.equal((await s.watch()).error.code, 'head_unknown');
+  assert.equal(subscriptions(s.fake), 0);
+
+  s.set(pullRequest());
+  await s.watch();
+  s.set(pullRequest({ head: null, checks: [check('unit', 'failure')] }));
+  await s.tick();
+  assert.equal(s.events().length, 0);
+
+  // A result that cannot be delivered waits while the daemon cannot confirm it.
+  s.rx.status = 500;
+  s.set(pullRequest({ checks: [check('unit', 'success')] }));
+  await s.tick();
+  assert.equal(s.events().length, 1);
+  s.set(pullRequest({ checks: [check('unit', 'success')] }), { error: { message: 'timeout' } });
+  for (let i = 0; i < 20; i++) await s.tick();
+  assert.equal(s.events().length, 1, 'not retried while stale');
+  s.rx.status = 200;
+  s.set(pullRequest({ checks: [check('unit', 'success')] }));
+  await s.tick();
+  assert.equal(s.events().length, 2, 'retried once confirmed again');
+
+  // Ended for a head nobody can name: say only that the watch is over.
+  s.set(pullRequest({ head: null, state: 'merged', isMerged: true }));
+  await s.tick();
+  const last = s.events().at(-1).data;
+  assert.deepEqual([last.kind, last.reason, last.state, last.headSha], ['tracking_lost', 'head_unknown', 'unknown', null]);
+  assert.equal(subscriptions(s.fake), 0);
+});
+
+test('a blocked pull request path delays neither turn nor attention events', { timeout: 20_000 }, async (t) => {
+  const s = await setup(t, { PASEO_BRIDGE_READ_TIMEOUT_MS: '4000' });
+  const WATCHED = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const MONITORED = 'cccccccc-1111-2222-3333-444444444444';
+  s.fake.agents.push(agentSnapshot(WATCHED, 'wks_other', 'idle'), agentSnapshot(MONITORED, 'wks_other', 'idle'));
+  s.fake.timelines[WATCHED] = [];
+  s.fake.timelines[MONITORED] = [];
+  const events = surface('dots', s.dispatch).events;
+  const subscribe = (topic) => events.subscribe({
+    name: `paseo.${topic}.alpha`, arguments: {},
+    delivery: { mode: 'webhook', url: `https://${HOST}/${topic}`, secret: SECRET }, cursor: null,
+  });
+  await s.subscribe();
+  await subscribe('thread_event');
+  await subscribe('attention_required');
+  await s.watch();
+  assert.equal((await s.call('watch_thread', { agent_id: WATCHED, filter: 'every_turn' })).error, undefined);
+  assert.equal((await s.call('send_followup', { agent_id: MONITORED, request_id: 'req-attention-1', text: 'go' })).error, undefined);
+  await s.settle();
+
+  // Both halves of the pull request path hang: its receiver, then the daemon lookup.
+  let release;
+  const hung = new Promise((r) => { release = r; });
+  s.rx.gate = (body) => (body.name.startsWith('paseo.change_request') ? hung : undefined);
+  s.set(pullRequest({ checks: [check('unit', 'failure')] }));
+  await until('the hung delivery', () => s.events().some((e) => e.name.startsWith('paseo.change_request')));
+  s.fake.stalled.add('agent.background_work.list.request');
+  s.set(pullRequest({ head: HEAD_B, checks: [check('unit', 'failure', 2)] }));
+  await s.daemon.listAgents();
+  assert.equal(s.service.changeRequests.running.size, 1);
+
+  const started = Date.now();
+  const named = (topic) => s.events().filter((e) => e.name === `paseo.${topic}.alpha`);
+  Object.assign(s.fake.agents.find((a) => a.id === MONITORED), {
+    status: 'running', activeTurn: { turnId: 'turn-ask', startedAt: null },
+    pendingPermissions: [{ id: 'q_1', provider: 'claude', kind: 'question', name: 'AskUserQuestion', title: 'q' }],
+  });
+  s.fake.stream(WATCHED, { type: 'turn_started', turnId: 'turn-done' });
+  s.fake.stream(WATCHED, { type: 'turn_completed', turnId: 'turn-done' });
+  s.clock.t += 5000;
+  // Raced, so that awaiting pull request work here fails instead of hanging.
+  const ticked = await Promise.race([s.service.tick().then(() => true), new Promise((r) => setTimeout(r, 1500, false))]);
+  if (!ticked) release();
+  assert.ok(ticked, 'tick did not wait for the pull request path');
+  await until('the turn event', () => named('thread_event').length === 1, 1500);
+  await until('the attention event', () => named('attention_required').length === 1, 1500);
+  assert.ok(Date.now() - started < 2000, 'turn monitoring did not wait for the pull request path');
+  assert.equal(named('thread_event')[0].data.turnId, 'turn-done');
+  assert.equal(s.service.changeRequests.running.size, 1, 'the pull request job was still blocked');
+  assert.ok(s.service.changeRequests.notifying, 'and so was its delivery');
+
+  // Shutdown does not hang on the stuck receiver.
+  const closing = Date.now();
+  await s.service.close();
+  assert.ok(Date.now() - closing < 6000);
+  assert.equal(subscriptions(s.fake), 0);
+  release();
+});
+
+test('many busy workspaces are observed with bounded concurrency and only their newest value', async (t) => {
+  const s = await setup(t, { PASEO_BRIDGE_READ_TIMEOUT_MS: '500' });
+  await s.subscribe();
+  const ids = Array.from({ length: 7 }, (_, i) => `wks_busy000${i}`);
+  const at = (i, over) => pullRequest({ number: 100 + i, url: `https://github.com/acme/widget/pull/${100 + i}`, ...over });
+  s.fake.workspaces = ids.map((id, i) => workspace(id, runtime(at(i))));
+  s.fake.agents = ids.map((id, i) => agentSnapshot(`dddddddd-1111-2222-3333-44444444444${i}`, id, 'idle'));
+  for (const [i, id] of ids.entries()) await s.watch({ workspace_id: id, number: 100 + i });
+  await s.settle();
+
+  s.fake.stalled.add('agent.background_work.list.request');
+  const jobs = s.service.changeRequests;
+  for (const head of [HEAD_B, HEAD_A, HEAD_B]) {
+    for (const [i, id] of ids.entries()) {
+      s.fake.workspaces[i].githubRuntime = runtime(at(i, { head, checks: [check('unit', 'failure', 2)] }));
+      s.fake.pushWorkspace(id);
+    }
+  }
+  await s.daemon.listAgents();
+  assert.equal(jobs.running.size, CHANGE_REQUEST_WATCH.maxConcurrency);
+  assert.ok(jobs.inbox.size <= ids.length, 'one waiting value per workspace at most');
+  await until('the backlog to drain', () => s.events().length === ids.length, 8000);
+  await jobs.idle();
+  assert.equal(s.events().length, ids.length, 'one result per workspace, not one per push');
+  assert.ok(s.events().every((e) => e.data.headSha === HEAD_B && e.data.nativeWatch === 'unknown'));
 });

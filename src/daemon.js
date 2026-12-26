@@ -274,14 +274,30 @@ export class Daemon {
   }
 
   /**
-   * Holds the daemon's native workspace-directory subscription, which is what keeps it
-   * refreshing tracked pull requests while no app is connected. Pushed updates are not read.
+   * Holds the daemon's native workspace-directory subscription for one exact workspace. It is
+   * what keeps the daemon refreshing a tracked pull request while no app is connected, and its
+   * snapshot (again after every reconnect) and updates carry the workspace descriptor.
+   * onAmbiguous: the pushed message does not say what the workspace looks like now.
    */
-  async holdWorkspaceTracking(workspaceId) {
+  async holdWorkspaceTracking(workspaceId, { onWorkspace, onAmbiguous }) {
     const client = await this.ensure();
-    const sub = client.raw.observeWorkspaces({ filter: { query: workspaceId }, page: { limit: 1 } });
+    // A query equal to the ID also matches a background workspace; other matches are ignored.
+    const sub = client.raw.observeWorkspaces({ filter: { query: workspaceId }, page: { limit: 5 } });
     const hold = { client, failed: false, release: () => Promise.resolve(sub.release()).catch(() => {}) };
-    sub.subscribe({ snapshot() {}, update() {}, error() { hold.failed = true; } });
+    sub.subscribe({
+      snapshot: ({ entries }) => {
+        const found = entries.find((w) => w.id === workspaceId);
+        if (found) onWorkspace(found);
+        else onAmbiguous();
+      },
+      update: ({ type, payload }) => {
+        if (type !== 'workspace_update') return;
+        if (payload.kind === 'upsert') {
+          if (payload.workspace.id === workspaceId) onWorkspace(payload.workspace);
+        } else if (payload.id === workspaceId) onAmbiguous();
+      },
+      error: () => { hold.failed = true; },
+    });
     try {
       await withTimeout(sub.ready, this.config.readTimeoutMs, 'workspace subscription');
     } catch {

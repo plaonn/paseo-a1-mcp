@@ -222,10 +222,11 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
     return ticking ??= poll().finally(() => { ticking = null; });
   }
   async function poll() {
-    // Independent of thread monitoring, and its failure must not stop the turn monitors.
+    // Only schedules: pull request work is never awaited here, and its failure must not
+    // stop the turn monitors.
     let changeRequestErr = null;
     try {
-      if (await changeRequests.hasWork()) await changeRequests.tick();
+      changeRequests.tick();
     } catch (e) {
       changeRequestErr = e;
     }
