@@ -370,6 +370,7 @@ export function renderConsentPage({
   targets,
   scopes,
   ticket,
+  googleOwner = false,
 }) {
   const familyLabel =
     actor === 'dots'
@@ -463,7 +464,9 @@ export function renderConsentPage({
     '</dd>' +
     '</dl>' +
     resourceHtml +
-    '<p>Approve only a connection you started yourself. Verify the exact callback URL above before entering the owner password. After 5 minutes you must start again from the original app.</p>' +
+    '<p>Approve only a connection you started yourself. Verify the exact callback URL above before ' +
+    (googleOwner ? 'approving with your Google account.' : 'entering the owner password.') +
+    ' After 5 minutes you must start again from the original app.</p>' +
     '<form method="post" action="/approve">' +
     '<input type="hidden" name="ticket" value="' +
     escapeHtml(ticket) +
@@ -474,7 +477,7 @@ export function renderConsentPage({
     '<p><label>Connection label color <select name="connection_color">' +
     colorOptions +
     '</select></label></p>' +
-    '<p><label>Owner password <input name="password" type="password" required autocomplete="current-password"></label></p>' +
+    (googleOwner ? '' : '<p><label>Owner password <input name="password" type="password" required autocomplete="current-password"></label></p>') +
     '<button type="submit" name="decision" value="allow">Allow connection</button> ' +
     '<button type="submit" name="decision" value="deny" formnovalidate>Deny</button>' +
     '</form></html>'

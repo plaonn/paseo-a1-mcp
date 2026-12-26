@@ -41,6 +41,7 @@ import {
   validateRegistrationMetadata,
   validateState,
 } from '../gateway/oauth-policy.js';
+import { bindingCookie, bindingName, loadGoogleOwner, ownerCheck } from './google-owner.js';
 
 // Standalone OAuth 2.1 authorization server for the A1 resource servers.
 //
@@ -96,9 +97,15 @@ export function loadIssuerSettings(raw) {
     seen.add(u.href);
     if (!Array.isArray(r.scopes) || r.scopes.length === 0 || !r.scopes.every((s) => SCOPE_RE.test(s)))
       throw Error('Invalid issuer.json: resource scopes');
-    return { uri: u.href, name: String(r.name ?? u.host).slice(0, 80), scopes: [...new Set(r.scopes)] };
+    const ownerAuth = r.owner_auth === undefined ? 'password' : r.owner_auth;
+    if (!['password', 'google'].includes(ownerAuth) || Object.hasOwn(r, 'ownerAuth'))
+      throw Error('Invalid issuer.json: resource owner_auth');
+    return { uri: u.href, name: String(r.name ?? u.host).slice(0, 80), scopes: [...new Set(r.scopes)], ownerAuth };
   });
-  return { issuer: raw.issuer, listen, accessTtl, resources };
+  const googleOwner = raw.google_owner === undefined ? undefined : loadGoogleOwner(raw.google_owner);
+  if (Boolean(googleOwner) !== resources.some((r) => r.ownerAuth === 'google'))
+    throw Error('Invalid issuer.json: google_owner and a resource with owner_auth "google" go together');
+  return { issuer: raw.issuer, listen, accessTtl, resources, googleOwner };
 }
 
 function writeJson(file, value) {
@@ -184,6 +191,8 @@ export async function createIssuer(
   const ipLimiter = effectiveRegLimit ? createIpRateLimiter(effectiveRegLimit) : null;
 
   const resourceFor = (uri) => settings.resources.find((r) => r.uri === uri);
+  const checkOwner = settings.googleOwner && ownerCheck(settings.googleOwner, { origin });
+  const ownerMark = settings.googleOwner && digest(settings.googleOwner.email);
   const pruneTombstones = (t = now()) => {
     const cutoff = t - REVOCATION_TOMBSTONE_MS;
     for (const [k, ts] of revokedChains) if (ts <= cutoff) revokedChains.delete(k);
@@ -279,6 +288,7 @@ export async function createIssuer(
     token_family,
     connection_name,
     connection_color,
+    google_owner,
     sourceKey,
   }) {
     const tMs = now();
@@ -302,6 +312,7 @@ export async function createIssuer(
       scopes,
       ...(connection_id ? { connection_id } : {}),
       ...(!connection_id && token_family ? { token_family } : {}),
+      ...(google_owner ? { google_owner } : {}),
       ...(connection_name ? { connection_name } : {}),
       ...(connection_color ? { connection_color } : {}),
       until: tMs + 30 * 86_400_000,
@@ -356,6 +367,23 @@ export async function createIssuer(
     };
   }
 
+  function consent(res, ticket, info) {
+    const resource = resourceFor(info.resource);
+    res.setHeader('Referrer-Policy', 'strict-origin');
+    res.setHeader('Content-Security-Policy', consentCspHeader(info.redirect_uri));
+    res.status(200).type('html').send(renderConsentPage({
+      headingPrefix: 'Paseo A1',
+      actor: info.actor,
+      claimedName: info.claimed_name,
+      redirectUri: info.redirect_uri,
+      resourceName: resource.name,
+      resourceUri: resource.uri,
+      scopes: info.scopes,
+      ticket,
+      googleOwner: resource.ownerAuth === 'google',
+    }));
+  }
+
   const provider = {
     clientsStore: {
       getClient: (id) => getLiveClient(id),
@@ -377,6 +405,7 @@ export async function createIssuer(
       const scopes = params.scopes?.length ? [...new Set(params.scopes)] : resource.scopes;
       if (!scopes.every((s) => resource.scopes.includes(s))) throw new InvalidScopeError('Unsupported scope');
       const actor = actorForRedirectUri(params.redirectUri);
+      const bind = resource.ownerAuth === 'google' ? randomToken() : undefined;
       let ticket;
       try {
         ticket = keep(
@@ -390,6 +419,7 @@ export async function createIssuer(
             resource: resource.uri,
             scopes,
             claimed_name: client.client_name,
+            ...(bind && { bind: digest(bind) }),
           },
           TICKET_TTL_MS
         );
@@ -400,27 +430,15 @@ export async function createIssuer(
         }
         throw err;
       }
-      res.setHeader('Referrer-Policy', 'strict-origin');
-      res.setHeader('Content-Security-Policy', consentCspHeader(params.redirectUri));
+      if (bind) {
+        res.setHeader('Set-Cookie', bindingCookie(ticket, bind, TICKET_TTL_MS / 1000));
+        return res.redirect(302, '/approve?ticket=' + ticket);
+      }
       res.setHeader(
         'Set-Cookie',
         '__Host-a1issuer=' + ticket + '; Path=/; Max-Age=300; Secure; HttpOnly; SameSite=Strict'
       );
-      res
-        .status(200)
-        .type('text/html; charset=utf-8')
-        .send(
-          renderConsentPage({
-            headingPrefix: 'Paseo A1',
-            actor,
-            claimedName: client.client_name,
-            redirectUri: params.redirectUri,
-            resourceName: resource.name,
-            resourceUri: resource.uri,
-            scopes,
-            ticket,
-          })
-        );
+      consent(res, ticket, tickets.get(ticket));
     },
     async challengeForAuthorizationCode(client, code) {
       const grant = codes.get(code);
@@ -449,8 +467,12 @@ export async function createIssuer(
         throw new InvalidGrantError('Invalid refresh token');
       }
       if (resource && resource.href !== old.resource) throw new InvalidTargetError('resource mismatch');
+      const current = resourceFor(old.resource);
+      if (!current || old.google_owner !== (current.ownerAuth === 'google' ? ownerMark : undefined))
+        throw new InvalidGrantError('Owner sign-in is required again');
       const granted = scopes?.length ? [...new Set(scopes)] : old.scopes;
-      if (!granted.every((s) => old.scopes.includes(s))) throw new InvalidScopeError('Scope was not granted');
+      if (!granted.every((s) => old.scopes.includes(s) && current.scopes.includes(s)))
+        throw new InvalidScopeError('Scope was not granted');
 
       // Link legacy rotated refresh chains synchronously before grace clamping and signing.
       const token_family = old.connection_id ? undefined : (old.token_family ?? newTokenFamilyId());
@@ -718,37 +740,82 @@ export async function createIssuer(
 
   app.use('/revoke', revocationHandler({ provider, ...(rateLimit !== undefined ? { rateLimit } : {}) }));
 
+  const waiting = (ticket) => {
+    const info = typeof ticket === 'string' && tickets.get(ticket);
+    return info && info.until > now() ? info : undefined;
+  };
+  const expired = 'This connection request has expired. Start the connection again from the original app.';
+  const wrongBrowser = 'Could not confirm the browser that started this connection. Allow cookies in the same browser and start again from the original app.';
+
+  // Only the loopback check can establish the owner. Repeat it at the click,
+  // then re-check the ticket before issuing a code because the check yields.
+  async function signedIn(req, res, ticket, info) {
+    const prefix = bindingName(ticket) + '=';
+    const bindings = req.headers.cookie?.split(/; */).filter((c) => c.startsWith(prefix));
+    if (bindings?.length !== 1 || !safeEqual(digest(bindings[0].slice(prefix.length)), info.bind)) {
+      res.status(400).type('text').send(wrongBrowser);
+      return false;
+    }
+    const who = await checkOwner(req.headers.cookie);
+    if (waiting(ticket) !== info) res.status(400).type('text').send(expired);
+    else if (who === 'owner') return true;
+    else if (who === 'signed_out') res.redirect(303, '/oauth2/start?rd=' + encodeURIComponent('/approve?ticket=' + ticket));
+    else if (who === 'other') res.status(403).type('text').send('This Google account cannot approve. Sign in as the owner and try again.');
+    else res.status(503).type('text').send('Could not check the Google sign-in. Try again later.');
+    return false;
+  }
+
+  if (checkOwner) {
+    app.get('/approve', async (req, res) => {
+      const { ticket } = req.query;
+      const info = waiting(ticket);
+      if (!info?.bind || Object.keys(req.query).length !== 1) return res.status(400).type('text').send(expired);
+      if (await signedIn(req, res, ticket, info)) consent(res, ticket, info);
+    });
+  }
+
   let failures = [];
-  app.post('/approve', express.urlencoded({ extended: false, limit: '16kb' }), (req, res) => {
+  app.post('/approve', express.urlencoded({ extended: false, limit: '16kb' }), async (req, res) => {
     const text = (code, msg) => res.status(code).type('text/plain; charset=utf-8').send(msg);
     const p = req.body ?? {};
     for (const v of Object.values(p)) {
       if (Array.isArray(v)) return text(400, 'Invalid form submission.');
     }
-    const info = typeof p.ticket === 'string' ? tickets.get(p.ticket) : undefined;
-    if (!info || info.until <= now())
-      return text(400, 'This connection request has expired. Start the connection again from the original app.');
-    if (req.headers.origin !== origin || !req.headers.cookie?.split(/; */).includes('__Host-a1issuer=' + p.ticket))
-      return text(
-        400,
-        'Could not confirm the browser that started this connection. Allow cookies in the same browser and start again from the original app.'
-      );
+    const info = waiting(p.ticket);
+    if (!info) return text(400, expired);
+    if (req.headers.origin !== origin) return text(400, wrongBrowser);
+    const google = resourceFor(info.resource).ownerAuth === 'google';
+    if (google) {
+      if (p.decision !== 'allow' && p.decision !== 'deny') return text(400, 'Invalid decision.');
+      if (!(await signedIn(req, res, p.ticket, info))) return;
+      if (waiting(p.ticket) !== info) return text(400, expired);
+    } else if (!req.headers.cookie?.split(/; */).includes('__Host-a1issuer=' + p.ticket)) {
+      return text(400, wrongBrowser);
+    }
+    // A generic registration may expire or be evicted while consent is pending.
+    const client = getLiveClient(info.client_id);
+    if (info.actor === 'client' && !client?.redirect_uris?.includes(info.redirect_uri))
+      return text(400, 'Registration expired. Start the connection again.');
     if (p.decision === 'deny') {
+      if (google) res.setHeader('Set-Cookie', bindingCookie(p.ticket, '', 0));
       tickets.delete(p.ticket);
       return res.redirect(
         303,
         appendRedirectParams(info.redirect_uri, { error: 'access_denied', state: info.state, iss: origin })
       );
     }
-    failures = failures.filter((t) => t > now() - 60_000);
-    if (failures.length >= 10) return text(429, 'Too many attempts. Wait a minute.');
-    if (!safeEqual(digest(String(p.password ?? '')), ownerHash)) {
-      failures.push(now());
-      return text(403, 'The password does not match. Go back and try again.');
+    if (!google) {
+      failures = failures.filter((t) => t > now() - 60_000);
+      if (failures.length >= 10) return text(429, 'Too many attempts. Wait a minute.');
+      if (!safeEqual(digest(String(p.password ?? '')), ownerHash)) {
+        failures.push(now());
+        return text(403, 'The password does not match. Go back and try again.');
+      }
     }
     const ownerLabel = sanitizeOwnerLabelInput(p);
     if (!ownerLabel.ok) return text(400, ownerLabel.error);
 
+    if (google) res.setHeader('Set-Cookie', bindingCookie(p.ticket, '', 0));
     tickets.delete(p.ticket);
     const connection_id = newConnectionId();
     if (Object.hasOwn(clients, info.client_id)) {
@@ -774,6 +841,7 @@ export async function createIssuer(
       codes,
       {
         ...info,
+        ...(google && { google_owner: ownerMark }),
         connection_id,
         ...(ownerLabel.value.name ? { connection_name: ownerLabel.value.name } : {}),
         ...(ownerLabel.value.color ? { connection_color: ownerLabel.value.color } : {}),
