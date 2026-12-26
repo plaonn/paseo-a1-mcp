@@ -1363,9 +1363,16 @@ test('re-audit regressions: all 9 key-value redaction cases, linear JWT scanner 
     ['same-line value starts with password=', 'token: password=abcde', ['password=abcde', 'abcde']],
     ['same-line value starts with secret:', 'password: secret:123456', ['secret:', '123456']],
     ['quoted literal key-colon value', 'token: "secret:"', ['secret:']],
+    ['quoted literal key-eq value', 'password="token="', ['token=']],
+    ['quoted key-colon before next-line user field', 'password="secret:"\nuser=alice', ['secret:']],
     ['unquoted trailing-colon secret at EOF', 'password=secret:', ['secret:']],
     ['unquoted trailing-colon secret before short word', 'password=secret: hi', ['secret:']],
+    ['unquoted key-colon before next-line user field', 'password=secret:\nuser=alice', ['secret:']],
+    ['unquoted key-eq before next-line user field', 'password=token=\nuser=alice', ['token=']],
+    ['unquoted key-colon before retries text', 'password=secret: retry_attempts', ['secret:']],
+    ['unquoted key-eq before retries text', 'password=token= retry_attempts', ['token=']],
     ['next-line contiguous short-tail value', 'token:\npassword=abc', ['password=abc']],
+    ['quoted short inner key + nested secret', 'token: "token": "realSecret123456"', ['realSecret123456']],
     // Adjacent / nested / empty sensitive keys across lines or explicit boundaries
     ['same-line space-separated nested secret', 'token: secret: realSecret123456', ['realSecret123456']],
     ['same-line quoted-value inner key', 'token: secret="realSecret123456"', ['realSecret123456']],
@@ -1409,21 +1416,25 @@ test('re-audit regressions: all 9 key-value redaction cases, linear JWT scanner 
     '{"status":"completed","name":"hello world","count":42}',
     'url=https://example.com/path?a=1&b=2&c=3',
     'normal_key: normal_value; other="plain text"',
+    'token=plainSecret123\nuser=alice',
+    'token: "secret:", user: "alice"',
+    'password="secret:"\nuser=alice',
   ]) {
-    assert.equal(redact(benign), baseRedact(benign), `benign text changed: ${benign}`);
+    assert.equal(redact(benign), baseRedact(benign), `benign/unambiguous text mismatch: ${benign}`);
   }
 
   // 1MB linear stress guard (catches quadratic eyJaaaaa-, nested sensitive keys, and key-run regressions).
-  for (const [label, payload] of [
-    ['1MB eyJaaaaa-', 'eyJaaaaa-'.repeat(116_500)],
-    ['1MB nested empty token:', 'token:\n'.repeat(150_000)],
-    ['1MB aaaaaaaaaaaa.', 'aaaaaaaaaaaa.'.repeat(80_000)],
-    ['1MB random key chars', Array.from({ length: 1_048_576 }, (_, i) => 'abcdefghijklmnopqrstuvwxyz0123456789_-'[(i * 31 + 7) % 38]).join('')],
+  for (const [label, payload, sameLength] of [
+    ['1MB eyJaaaaa-', 'eyJaaaaa-'.repeat(116_500), true],
+    ['1MB nested empty token:', 'token:\n'.repeat(150_000), false],
+    ['1MB aaaaaaaaaaaa.', 'aaaaaaaaaaaa.'.repeat(80_000), true],
+    ['1MB random key chars', Array.from({ length: 1_048_576 }, (_, i) => 'abcdefghijklmnopqrstuvwxyz0123456789_-'[(i * 31 + 7) % 38]).join(''), true],
   ]) {
     const start = performance.now();
     const out = redact(payload);
     const ms = performance.now() - start;
-    assert.equal(out.length, payload.length, label);
+    if (sameLength) assert.equal(out.length, payload.length, label);
+    else assert.ok(out.length > 0 && !out.includes('\ntoken:'), label);
     assert.ok(ms < 500, `${label} took ${ms.toFixed(1)}ms (expected linear <500ms)`);
   }
 

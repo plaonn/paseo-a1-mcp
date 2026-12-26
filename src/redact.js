@@ -29,8 +29,6 @@ const isKeyOrB64UrlCode = (c) =>
   c === 95 || // _
   c === 45; // -
 
-const isLineBreakCode = (c) => c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
-
 const isWhitespaceAt = (str, idx) => {
   const c = str.charCodeAt(idx);
   if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || c === 160) return true;
@@ -51,44 +49,20 @@ const isSensitiveKeySlice = (str, start, end) => {
   return SENSITIVE_SUFFIX_RE.test(str.slice(tailStart, end));
 };
 
-// Returns true when there are at least 6 non-stop characters (or another token after a line break)
-// immediately after an inner key's [:=] delimiter, meaning handing off will mask a real secret
-// rather than leaving a short/empty same-line value exposed.
-function hasFollowingValueOrBreak(str, afterDelim, len) {
-  let q = afterDelim;
-  while (q < len && isWhitespaceAt(str, q)) {
-    if (isLineBreakCode(str.charCodeAt(q))) return true;
-    q++;
-  }
-  if (q < len && (str.charCodeAt(q) === 34 || str.charCodeAt(q) === 39)) q++;
-  let count = 0;
-  while (q < len && count < 6 && !isValueStopAt(str, q)) {
-    q++;
-    count++;
-  }
-  return count >= 6;
-}
-
-// Determines whether a candidate value token `valStart..valEnd` is actually an adjacent/nested
-// sensitive key whose own value lies OUTSIDE `valStart..valEnd` (so swallowing `valStart..valEnd`
-// would expose the real secret). Same-line contiguous values that merely begin with a key-like
-// prefix (e.g. `password=token=abc`, `password=secret:1234`, `api_key: "password=12345"`) return
-// -1 so the entire secret value is masked in full.
-function findNestedSensitiveKeyForValue(str, valStart, valEnd, openQuote, sawNewline, len) {
+// Checks whether a candidate value token `valStart..valEnd` ends with (or is followed outside
+// quotes by) a nested sensitive key delimiter `:` or `=`. Returns the delimiter index or -1.
+// Callers conservatively mask `valStart..valEnd` itself AND chain from the returned delimiter,
+// eliminating guesswork between a key-shaped secret value and a nested sensitive key.
+function findNestedSensitiveKeyDelim(str, valStart, valEnd, openQuote, len) {
   if (valEnd <= valStart) return -1;
   let kStart = valStart;
-  let hasStructuralOpener = false;
   if (!openQuote) {
     const first = str.charCodeAt(kStart);
-    if (first === 123 || first === 91 || first === 40) { // { [ (
-      kStart++;
-      hasStructuralOpener = true;
-    }
+    if (first === 123 || first === 91 || first === 40) kStart++; // { [ (
   }
   if (kStart >= valEnd) return -1;
 
-  // Case 1 (unquoted): `valStart..valEnd` is `<key>:` or `<key>=` (e.g. `secret:`, `{secret:`,
-  // `secret="value"` where `"` terminated valEnd right after `=`), so the inner value is past valEnd.
+  // Case 1 (unquoted): `valStart..valEnd` is `<sensitiveKey>:` or `<sensitiveKey>=`.
   const lastCode = str.charCodeAt(valEnd - 1);
   if (!openQuote && (lastCode === 58 /* ':' */ || lastCode === 61 /* '=' */)) {
     const kEnd = valEnd - 1;
@@ -96,14 +70,11 @@ function findNestedSensitiveKeyForValue(str, valStart, valEnd, openQuote, sawNew
     for (let j = kStart; j < kEnd; j++) {
       if (!isKeyOrB64UrlCode(str.charCodeAt(j))) return -1;
     }
-    if (sawNewline || hasStructuralOpener || hasFollowingValueOrBreak(str, valEnd, len)) {
-      return kStart;
-    }
-    return -1;
+    return valEnd - 1;
   }
 
-  // Case 2 (quoted or space-before-delimiter): the entire `kStart..valEnd` is a sensitive key
-  // followed outside valEnd by optional matching closing quote + whitespace + `:` or `=`.
+  // Case 2 (quoted or space-before-delimiter): `kStart..valEnd` is `<sensitiveKey>` followed
+  // outside `valEnd` by matching closing quote (if quoted) + optional whitespace + `:` or `=`.
   if (!isSensitiveKeySlice(str, kStart, valEnd)) return -1;
   for (let j = kStart; j < valEnd; j++) {
     if (!isKeyOrB64UrlCode(str.charCodeAt(j))) return -1;
@@ -114,12 +85,7 @@ function findNestedSensitiveKeyForValue(str, valStart, valEnd, openQuote, sawNew
     q++;
   }
   while (q < len && isWhitespaceAt(str, q)) q++;
-  if (q < len && (str.charCodeAt(q) === 58 /* ':' */ || str.charCodeAt(q) === 61 /* '=' */)) {
-    if (sawNewline || hasStructuralOpener || hasFollowingValueOrBreak(str, q + 1, len)) {
-      return kStart;
-    }
-  }
-  return -1;
+  return q < len && (str.charCodeAt(q) === 58 /* ':' */ || str.charCodeAt(q) === 61 /* '=' */) ? q : -1;
 }
 
 // Strictly linear O(N) JWT recognizer replacing the quadratic `\beyJ[A-Za-z0-9_-]{8,}\.…` regex.
@@ -197,9 +163,9 @@ const ALREADY_REDACTED = new Set([
 // Strictly linear O(N) forward key-value secret redaction:
 // - Scans complete key runs of arbitrary length and tests only the bounded 16-char tail in O(1).
 // - Handles full JS whitespace (\s: spaces, tabs, LF, CRLF, NBSP) before and after [:=].
-// - Hands off only when the candidate value is a genuine nested/adjacent sensitive key whose own
-//   value lies outside `valStart..valEnd`, preserving full masking of secret values that merely
-//   start with key-like text (e.g. `password=token=abc`, `password=secret:1234`).
+// - In any ambiguous value/nested-key boundary, conservatively masks the candidate value token
+//   itself AND chains to mask any following nested sensitive value (never leaving a key-shaped
+//   secret token visible).
 // - Never stops at '&' so passwords containing '&' remain fully redacted.
 function redactKeyValues(input) {
   let out = '';
@@ -228,51 +194,44 @@ function redactKeyValues(input) {
       continue;
     }
 
-    // Full whitespace (\s*) + optional opening quote after [:=].
-    p++;
-    let sawNewline = false;
-    while (p < len && isWhitespaceAt(input, p)) {
-      if (isLineBreakCode(input.charCodeAt(p))) sawNewline = true;
-      p++;
-    }
-    let openQuote = 0;
-    if (p < len && (input.charCodeAt(p) === 34 || input.charCodeAt(p) === 39)) {
-      openQuote = input.charCodeAt(p);
-      p++;
-    }
-    const valStart = p;
-    while (p < len && !isValueStopAt(input, p)) p++;
-    const valEnd = p;
+    let delimPos = p;
+    while (true) {
+      let cur = delimPos + 1;
+      while (cur < len && isWhitespaceAt(input, cur)) cur++;
+      let openQuote = 0;
+      if (cur < len && (input.charCodeAt(cur) === 34 || input.charCodeAt(cur) === 39)) {
+        openQuote = input.charCodeAt(cur);
+        cur++;
+      }
+      const valStart = cur;
+      while (cur < len && !isValueStopAt(input, cur)) cur++;
+      const valEnd = cur;
 
-    // Only hand off when `valStart..valEnd` is a genuine adjacent/nested sensitive key whose own
-    // value lies outside `valStart..valEnd`, never when it is a contiguous key-like secret value.
-    const nestedKeyAt = findNestedSensitiveKeyForValue(input, valStart, valEnd, openQuote, sawNewline, len);
-    if (nestedKeyAt !== -1) {
-      i = nestedKeyAt;
-      continue;
-    }
+      const nestedDelimPos = findNestedSensitiveKeyDelim(input, valStart, valEnd, openQuote, len);
 
-    if (valEnd - valStart < 6) {
-      i = valStart;
-      continue;
-    }
+      if (valEnd - valStart >= 6) {
+        const val = input.slice(valStart, valEnd);
+        let afterVal = valEnd;
+        if (val.toLowerCase() === 'bearer') {
+          while (afterVal < len && isWhitespaceAt(input, afterVal)) afterVal++;
+        }
+        const alreadyMasked =
+          ALREADY_REDACTED.has(val) ||
+          (val.toLowerCase() === 'bearer' && afterVal > valEnd && input.startsWith('[redacted', afterVal));
+        if (!alreadyMasked) {
+          out += input.slice(last, valStart) + '[redacted]';
+          last = valEnd;
+        }
+      }
 
-    const val = input.slice(valStart, valEnd);
-    let afterVal = valEnd;
-    if (val.toLowerCase() === 'bearer') {
-      while (afterVal < len && isWhitespaceAt(input, afterVal)) afterVal++;
-    }
-    if (
-      ALREADY_REDACTED.has(val) ||
-      (val.toLowerCase() === 'bearer' && afterVal > valEnd && input.startsWith('[redacted', afterVal))
-    ) {
-      i = valEnd;
-      continue;
-    }
+      if (nestedDelimPos !== -1) {
+        delimPos = nestedDelimPos;
+        continue;
+      }
 
-    out += input.slice(last, valStart) + '[redacted]';
-    last = valEnd;
-    i = valEnd;
+      i = valEnd - valStart >= 6 ? valEnd : valStart;
+      break;
+    }
   }
   return last === 0 ? input : out + input.slice(last);
 }
