@@ -21,12 +21,12 @@ const email = 'owner@example.com';
 const password = 'fixture';
 const verifier = 'v'.repeat(43);
 
-function config(check_url) {
+function config(check_url, second = { uri: secondary, scopes: ['other:use'], owner_auth: 'google' }) {
   return {
     issuer: origin,
     resources: [
       { uri: primary, scopes: ['a1:read', 'a1:write'] },
-      { uri: secondary, scopes: ['other:use'], owner_auth: 'google' },
+      second,
     ],
     google_owner: { email, cookie_name: '__Host-example', check_url },
   };
@@ -48,7 +48,7 @@ function endpoints(base) {
   return { request, form, refresh };
 }
 
-async function fixture(t, cli = false) {
+async function fixture(t, cli = false, second) {
   const seen = [];
   const proxy = createServer((req, res) => {
     seen.push(req.headers);
@@ -61,7 +61,7 @@ async function fixture(t, cli = false) {
     else res.writeHead(302, { location: '/unexpected' });
     res.end();
   });
-  const settings = config((await listen(t, proxy)) + '/oauth2/auth');
+  const settings = config((await listen(t, proxy)) + '/oauth2/auth', second);
   const dir = mkTempDir(t, 'issuer-mixed-');
   const clock = { now: Date.now() };
   let base;
@@ -317,4 +317,29 @@ test('legacy grants survive restart with the same key, owner, grace period and r
   const first = await (await final.rotate('first')).json();
   assert.equal(decodeJwt(first.access_token).aud, primary);
   assert.equal(first.scope, 'a1:read');
+});
+
+test('synthetic RC resource: service title, no A1 label fields, exact approval without labels', async (t) => {
+  const p = await fixture(t, false, { uri: secondary, name: 'Remote Computer', scopes: ['rc:use'], owner_auth: 'google' });
+  const a = await p.begin();
+  const page = await a.page();
+  assert.equal(page.status, 200);
+  const csp = page.headers.get('content-security-policy');
+  assert.match(csp, /style-src 'sha256-[A-Za-z0-9+/=]+'$/);
+  const html = await page.text();
+  assert.match(html, /<h1>Remote Computer · External MCP client \(unverified\)<\/h1>/);
+  assert.ok(html.includes(callback) && html.includes(secondary) && html.includes('rc:use'));
+  assert.doesNotMatch(html, /Paseo A1|a1:|connection_name|connection_color|webhook/i);
+  assert.equal((await a.approve({ decision: 'deny' })).status, 303);
+  const b = await p.begin();
+  const allow = await b.approve();
+  assert.equal(allow.status, 303);
+  const back = new URL(allow.headers.get('location'));
+  assert.equal(back.origin + back.pathname, new URL(callback).origin + '/callback');
+  assert.equal(back.searchParams.get('state'), 'state');
+  const tokens = await (await p.exchange(back.searchParams.get('code'))).json();
+  const claims = decodeJwt(tokens.access_token);
+  assert.equal(claims.scope, 'rc:use');
+  assert.equal(claims.connection_name, undefined);
+  assert.equal(claims.connection_color, undefined);
 });
