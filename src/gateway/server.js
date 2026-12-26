@@ -22,6 +22,7 @@ import { ToolError } from '../tools.js';
 import { ID_RE } from '../config.js';
 import { WATCH } from '../completion/core.js';
 import { THREAD_FILTERS, THREAD_WATCH } from '../thread-watch/core.js';
+import { CHANGE_REQUEST_WATCH } from '../change-request/core.js';
 import { LIMITS } from '../events/base.js';
 
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
@@ -119,6 +120,25 @@ const methods = {
   unwatch_thread: [
     'Unsubscribe from a watched thread, stop observing it, and suppress any undelivered thread events. Does not stop the agent.',
     { agent_id: id },
+    true,
+  ],
+  get_change_request: [
+    'Read the pull request and CI state Paseo already tracks for one workspace, from its cache (no forge request). observation is cached, stale or unknown; unknown never means there is no pull request.',
+    { workspace_id: id },
+  ],
+  watch_change_request: [
+    'Subscribe paseo.change_request events for one pull request that Paseo already tracks on this workspace; repo (owner/name) and number must match it. Does not wake or message any agent.',
+    {
+      workspace_id: id,
+      repo: z.string().max(256).regex(/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)+$/),
+      number: z.int().min(1),
+      ttl_ms: z.int().min(CHANGE_REQUEST_WATCH.minTtlMs).max(CHANGE_REQUEST_WATCH.maxTtlMs).optional(),
+    },
+    true,
+  ],
+  unwatch_change_request: [
+    'Stop watching the pull request of a workspace and suppress undelivered events.',
+    { workspace_id: id },
     true,
   ],
   create_task: [
@@ -222,7 +242,10 @@ const methods = {
   ],
 };
 
-const DOTS_ONLY_METHODS = new Set(['watch_thread', 'unwatch_thread']);
+const DOTS_ONLY_METHODS = new Set(['watch_thread', 'unwatch_thread', 'watch_change_request', 'unwatch_change_request']);
+const CHANGE_REQUEST_METHODS = new Set(['get_change_request', 'watch_change_request', 'unwatch_change_request']);
+// Write tools that only add or remove a gateway-side record.
+const NOT_DESTRUCTIVE = new Set(['set_workspace_label_default', 'watch_change_request', 'unwatch_change_request']);
 
 // scopes === undefined means an unrestricted caller (the built-in OAuth with legacy 'paseo'
 // scope, or the worker which trusts its mTLS gateway). Otherwise reads need a1:read and writes
@@ -259,7 +282,7 @@ export function surface(callerOrActor, dispatch, { scopes } = {}) {
       name,
       description,
       inputSchema,
-      annotations: { readOnlyHint: !write, destructiveHint: name === 'set_workspace_label_default' ? false : !!write, openWorldHint: !!write },
+      annotations: { readOnlyHint: !write, destructiveHint: NOT_DESTRUCTIVE.has(name) ? false : !!write, openWorldHint: !!write },
       handler: wrap(async (input) => {
         const parsed = schema.safeParse(input);
         if (!parsed.success) throw new ToolError('invalid_argument', 'Invalid or missing parameter');
@@ -566,6 +589,14 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker:
     const remote = Boolean(worker && msg.target === workerTarget);
     if (msg.method !== 'create_task') {
       if (!remote) return local(msg);
+      if (CHANGE_REQUEST_METHODS.has(msg.method)) {
+        try { return await worker(msg); }
+        catch (e) {
+          // An older worker rejects a method it does not know with HTTP 400.
+          if (isRejectedMethod(e)) throw new ToolError('unsupported', 'worker does not support pull request tools; update the worker');
+          throw e;
+        }
+      }
       if (msg.method === 'list_workspaces') {
         if (msg.args?.label !== undefined) {
           try { return await worker(msg); }

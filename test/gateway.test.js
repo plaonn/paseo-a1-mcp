@@ -99,7 +99,7 @@ for (const [actor, redirect_uri] of [
         })
       ).json();
     const listedEvents = (await rpc('events/list')).result.events;
-    assert.equal(listedEvents.length, actor === 'dots' ? 9 : 0);
+    assert.equal(listedEvents.length, actor === 'dots' ? 12 : 0);
     if (actor === 'dots') {
       const turnFinished = listedEvents.find((e) => e.name === 'paseo.turn_finished.alpha');
       assert.deepEqual(Object.keys(turnFinished.payloadSchema.properties).sort(), ['agentId', 'requestId', 'status']);
@@ -108,7 +108,7 @@ for (const [actor, redirect_uri] of [
       assert.deepEqual(Object.keys(threadEvt.payloadSchema.properties).sort(), ['agentId', 'category', 'status', 'turnId']);
     }
     const listedTools = (await rpc('tools/list')).result.tools;
-    assert.equal(listedTools.length, actor === 'dots' ? 31 : 29);
+    assert.equal(listedTools.length, actor === 'dots' ? 34 : 30);
     assert.equal(Boolean(listedTools.find((x) => x.name === 'watch_thread')), actor === 'dots');
     assert.equal(Boolean(listedTools.find((x) => x.name === 'unwatch_thread')), actor === 'dots');
     const listProfilesDef = listedTools.find((x) => x.name === 'list_profiles');
