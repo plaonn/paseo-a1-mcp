@@ -18,8 +18,9 @@ Every tool takes a `target`, one of the names in `targets.json` (plus the worker
 
 | Category | Tools |
 |---|---|
-| Read | `list_projects`, `list_workspaces`, `list_models`, `list_profiles`, `list_threads`, `read_thread`, `get_turn`, `list_pending_permissions`, `get_delivery`, `get_watch`, `get_usage_pools` |
+| Read | `list_projects`, `list_workspaces`, `list_models`, `list_profiles`, `list_threads`, `read_thread`, `get_turn`, `list_pending_permissions`, `get_delivery`, `get_watch`, `get_usage_pools`, `get_change_request` |
 | Agent work and control | `create_task` (new workspace via `project_id`, or existing workspace via `workspace_id`), `send_followup`, `watch_turn`, `cancel_watch`, `watch_thread`, `unwatch_thread`, `cancel_agent`, `archive_agent`, `kill_agent`, `respond_to_permission` |
+| Pull request events (OpenAI actor) | `watch_change_request`, `unwatch_change_request` |
 | Terminals | `list_terminals`, `create_terminal`, `send_terminal_keys`, `capture_terminal`, `kill_terminal` |
 | Workspace scripts | `list_workspace_scripts`, `start_workspace_script`, `stop_workspace_script` |
 
@@ -49,6 +50,46 @@ In the create response, read `creation_state`, `delivery_state`, `turn_watch`, `
 - If 100 threads are already validly watched, no other thread is evicted: the response shows `thread_watch.registration=limit_reached` and the existing turn watch and send are still attempted.
 - If the send stops before it happens because no turn-watch slot is free, the response is `delivery_state=not_sent` with `delivery_error=limit_reached`. An ambiguous `unknown` must not be retried with a new ID.
 - Within the same actor and target the gateway distinguishes receivers by the normalized full webhook URL. For the same turn ID or question ID of the same agent it tries the thread path first. Existing subscriptions at other URLs are kept. While a delivery record exists, a retry of the same event uses the original path and event ID. Because a response can be lost, receivers should de-duplicate by event ID.
+
+## Pull request and CI state
+
+A1 reuses what the Paseo daemon already tracks for a workspace. It runs no forge client or poller of its own, receives no forge webhook, never uses Paseo's agent-scoped `subscribe_change_request`, and never retries CI, changes code or messages an agent. Deciding whether to resume work is up to the assistant.
+
+Paseo finds that pull request from the workspace's current branch or its upstream. A worktree on a branch with no upstream and a different name than the pull request's head reports `no_tracked_pull_request`, even though the pull request exists.
+
+`get_change_request` (`target`, `workspace_id`) reads the daemon's cached descriptor of that one workspace and causes no forge request. It returns `repo`, `number`, `url`, `state`, `draft`, `head_sha`, `checks_status`, `checks_settled` and check names, workflows and statuses (at most 100). Titles, branch names, authors, reviews, comments, check URLs and logs are not returned. `observation` is:
+
+| Value | Meaning |
+|---|---|
+| `cached` | The daemon's last result had no error. The daemon does not say when it was refreshed. |
+| `stale` | A later refresh failed and the daemon kept the earlier value. |
+| `unknown` | No usable value; see `reason`. Only `no_tracked_pull_request` means the daemon found none. |
+
+`watch_change_request` (`target`, `workspace_id`, `repo`, `number`, optional `ttl_ms`: default 7 days, 60 seconds to 30 days, at most 20 per target) is the explicit opt-in. It registers only if the daemon currently tracks exactly that open pull request on that workspace and reports its head commit; a mismatch is refused without saying what is tracked instead. While a watch is live, the gateway holds one native workspace subscription for it. That subscription is what keeps the daemon refreshing when no Paseo app is connected, and it has the same effect as a connected app: the daemon may query the forge for its other foreground workspaces too, on its own schedule.
+
+A watch is driven by that subscription's messages: the snapshot (sent again after every reconnect) and the updates, both of which carry the daemon's workspace descriptor. A1 reads the cache itself only at registration, when a message does not say what the workspace looks like now (removed or not listed), to confirm an absence, after a failed read, and once a minute for a background or directory workspace or while the subscription cannot be made. The daemon pushes for a foreground git workspace with an open pull request, which it keeps refreshing on its own.
+
+This work runs beside turn and question monitoring and is never awaited by it: at most four workspaces at once, only the newest value of each, and a slow webhook receiver delays only pull request events.
+
+Events are `paseo.change_request.<target>`, with `workspaceId`, `repo`, `number`, `kind`, `reason`, `state`, `headSha`, `headReappeared`, `checksStatus`, `checksSettled` and `nativeWatch`:
+
+- `checks`: the aggregate became `success` or `failure` (a failure can be sent once while other checks still run and once when they settle).
+- `state`: the pull request was closed or merged. The watch then ends, so reopening is not noticed.
+- `tracking_lost`: `pull_request_changed`, `pull_request_not_tracked` (after 60 seconds), `workspace_unavailable` or `head_unknown` (closed or merged without a reported head). Nothing about a replacement is included, and the watch ends.
+
+Pending results are not sent. No result is reported from stale data or without a head commit, and an undelivered one waits while the daemon cannot confirm it. The state at registration is not replayed. Only the newest result is delivered: a newer head or a rerun cancels an older undelivered one. The event ID is derived from the workspace, pull request URL, head, state, aggregate and the check run URLs (the failed runs for a failure), so repeated messages do not repeat an event. De-duplicate by event ID.
+
+`nativeWatch` says whether an agent **of that workspace** holds Paseo's own watch on the pull request (`present`, `seen_earlier`, `none`, `unknown`). Paseo wakes such an agent itself, so do not send it the same work when the value is `present` or `seen_earlier`. A watch held by an agent of another workspace is not detected, and `none` is not proof that nobody was woken.
+
+Known gaps (checking the forge directly is the assistant's call):
+
+- `head_sha` comes from a field the daemon 0.22.4 sends without declaring it in the protocol schema. If another version omits it, watching is refused (`head_unknown`) and no result is reported; `get_change_request` still answers with `head_sha: null`.
+- Only the newest value is compared. What happens and reverts in between, or while the gateway or daemon is down, is lost. Right after a daemon restart the cache is empty (`unknown`).
+- The daemon does not refresh a background or idle directory workspace unless something else makes it do so; reading its cache once a minute cannot change that.
+- Workspaces sharing one directory show the same pull request.
+- The daemon's aggregate counts a `cancelled` check as not failed, and keeps one check per name. A check without a run URL that is rerun to the same result looks unchanged.
+- A rerun that shows `success` before all checks are registered can be followed by a second event.
+- An older worker answers these tools with `unsupported`; subscribing to its event fails.
 
 ## Checking and stopping
 

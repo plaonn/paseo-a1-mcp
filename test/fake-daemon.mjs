@@ -26,6 +26,10 @@ export class FakeDaemon {
     this.serverId = 'fake-daemon';
     this.agents = []; // agent snapshots
     this.workspaces = []; // workspace descriptors
+    this.workspaceSubscriptions = new Map(); // subscriptionId -> socket
+    this.workspaceQueries = new Map(); // subscriptionId -> filter.query
+    this.stalled = new Set(); // message types that are never answered
+    this.backgroundWork = {}; // agentId -> background work items
     this.projects = []; // project descriptors
     this.labelCatalog = []; // [{ name, color }]
     this.labelCatalogRace = null;
@@ -74,7 +78,10 @@ export class FakeDaemon {
     this.port = this.wss.address().port;
     this.wss.on('connection', (ws) => {
       this.sockets.add(ws);
-      ws.on('close', () => this.sockets.delete(ws));
+      ws.on('close', () => {
+        this.sockets.delete(ws);
+        for (const [id, owner] of this.workspaceSubscriptions) if (owner === ws) this.workspaceSubscriptions.delete(id);
+      });
       ws.on('message', (d) => this.#onFrame(ws, JSON.parse(String(d))));
     });
     return this;
@@ -86,6 +93,16 @@ export class FakeDaemon {
   }
 
   dropConnections() { for (const ws of this.sockets) ws.terminate(); }
+
+  /** What the daemon sends subscribers when a descriptor changes or is removed. */
+  pushWorkspace(id) {
+    const workspace = this.workspaces.find((w) => w.id === id);
+    for (const [subscriptionId, ws] of this.workspaceSubscriptions) {
+      const query = this.workspaceQueries.get(subscriptionId);
+      if (ws.readyState !== 1 || (query && !id.includes(query))) continue;
+      this.#send(ws, { type: 'workspace_update', payload: workspace ? { kind: 'upsert', workspace, subscriptionId } : { kind: 'remove', id, subscriptionId } });
+    }
+  }
 
   stream(agentId, event) {
     let n = 0;
@@ -118,6 +135,7 @@ export class FakeDaemon {
     const m = f.message;
     if (!m) return;
     this.frames.push(m);
+    if (this.stalled.has(m.type)) return;
     const rid = m.requestId;
     const reply = (type, payload) => this.#send(ws, { type, payload: { requestId: rid, ...payload } });
     switch (m.type) {
@@ -288,16 +306,24 @@ export class FakeDaemon {
       case 'fetch_workspaces_request': {
         let list = [...this.workspaces];
         if (m.filter?.projectId) list = list.filter((w) => w.projectId === m.filter.projectId);
+        if (m.filter?.query) list = list.filter((w) => w.id.includes(m.filter.query));
         const limit = m.page?.limit ?? 200;
         const start = m.page?.cursor ? Number(m.page.cursor) : 0;
         const hasMore = start + limit < list.length;
+        const subscriptionId = m.subscribe ? `ws-${rid}` : null;
+        if (subscriptionId) {
+          this.workspaceSubscriptions.set(subscriptionId, ws);
+          this.workspaceQueries.set(subscriptionId, m.filter?.query);
+        }
         return reply('fetch_workspaces_response', {
           entries: list.slice(start, start + limit),
           emptyProjects: [],
           pageInfo: { nextCursor: hasMore ? String(start + limit) : null, prevCursor: null, hasMore },
-          subscriptionId: null,
+          subscriptionId,
         });
       }
+      case 'agent.background_work.list.request':
+        return reply('agent.background_work.list.response', { agentId: m.agentId, items: this.backgroundWork[m.agentId] ?? [], error: null });
       case 'fetch_agent_timeline_request': return this.#timeline(m, reply);
       case 'agent.timeline.set_subscription.request':
         if (!this.watchers.has(ws)) this.watchers.set(ws, new Map());
@@ -305,6 +331,7 @@ export class FakeDaemon {
         return reply('agent.timeline.set_subscription.response', { agentIds: m.agentIds, subscriptionId: `tl-${rid}` });
       case 'subscription.release.request':
         this.watchers.get(ws)?.delete(m.subscriptionId);
+        this.workspaceSubscriptions.delete(m.subscriptionId);
         return reply('subscription.release.response', { subscriptionId: m.subscriptionId });
       case 'agent.queue.sync.request': {
         if (this.failReads) return reply('agent.queue.sync.response', { error: 'daemon read failure' });

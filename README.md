@@ -13,6 +13,7 @@ Paseo A1 MCP is an **unofficial, agent-first MCP gateway for Paseo**. It is not 
 - One HTTPS endpoint, one owner-approved OAuth 2.1 connection (dynamic client registration, PKCE S256) for your Paseo daemon(s). Each tool takes a `target` naming the host.
 - Hand off work with `create_task` and `send_followup`. Retries are idempotent by `request_id`, and delivery is reported separately from task success.
 - Exact-turn tracking: `watch_turn`, `get_watch`, `get_turn` and, for the ChatGPT/OpenAI actor, webhook events (`paseo.turn_finished.<target>`, `paseo.attention_required.<target>`, `paseo.thread_event.<target>`). An outcome is `completed` only when the exact turn's live completion was observed; otherwise it is reported as `unknown`. See [turn result recovery limits](docs/turn-receipt.md).
+- Pull request and CI state that Paseo already tracks for a workspace (`get_change_request`), with opt-in `paseo.change_request.<target>` events for the OpenAI actor. No separate forge poller; see [limits](docs/gateway.md#pull-request-and-ci-state).
 - Read-only discovery of projects, workspaces, threads, models, agent profiles and usage, plus terminal and workspace-script control and permission responses.
 - Optional separate OAuth issuer: sign in on a small public host while each gateway only verifies short-lived, audience-bound tokens ([split deployment](docs/split-issuer.md)).
 - Optional second machine: a worker process on another host can be connected over mutual TLS ([setup guide](docs/install.md#optional-worker-on-a-second-machine)).
