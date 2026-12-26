@@ -18,6 +18,7 @@
     "docs/",
     "deploy/",
     "examples/",
+    "assets/logo/A1-hybrid-bookman.svg",
     "README.ko.md"
   ],
   "engines": {
