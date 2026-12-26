@@ -29,8 +29,13 @@ ChatGPT / Claude ──OAuth──▶ issuer (public HTTPS: authorize, token, re
 
 It creates `state/` there (`signing-key.pem`, `clients.json`, `refresh.json`, all mode `0600`). Put the issuer behind
 HTTPS; see [`a1-issuer.caddy.example`](../deploy/issuer/a1-issuer.caddy.example) and
-[`a1-issuer.service.example`](../deploy/issuer/a1-issuer.service.example). Dynamic client registration accepts only the
-ChatGPT and Claude connector callbacks.
+[`a1-issuer.service.example`](../deploy/issuer/a1-issuer.service.example). Dynamic client registration accepts exact
+canonical `https://` callbacks and explicit-port RFC 8252 loopback callbacks (`http://127.0.0.1:<port>/...`,
+`http://[::1]:<port>/...`, `http://localhost:<port>/...`), enforcing exact redirect URI matching without port
+wildcarding and without fetching or rendering remote client metadata URLs. Each approved authorization mints a durable
+`connection_id` and carries any owner-chosen connection label name/color strictly as display metadata (never permission);
+only verified OpenAI callbacks gain OpenAI webhook event capabilities. Existing `clients.json` and `refresh.json` entries
+continue working without migration, and corrupt state files fail closed.
 
 If `resources` has more than one entry, a client must name the one it wants with the `resource` parameter; a request
 without it fails with `invalid_target`.

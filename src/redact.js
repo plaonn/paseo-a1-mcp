@@ -8,7 +8,7 @@ const RULES = [
   [/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/g, '[redacted-token]'],
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g, '[redacted-token]'],
   [/\bAKIA[0-9A-Z]{16}\b/g, '[redacted-key]'],
-  [/\b((?:api[_-]?key|secret|token|password|passwd|authorization)["']?\s*[:=]\s*["']?)[^\s"',;]{6,}/gi, '$1[redacted]'],
+  [/\b((?:[a-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd)|authorization|code_verifier)["']?\s*[:=]\s*["']?)[^\s"',;&]{6,}/gi, '$1[redacted]'],
   [/(?:~|\/Users\/[^\s/"'`]+|\/home\/[^\s/"'`]+|\/var\/folders|\/private\/var|\/tmp|\/opt|\/etc|\/Volumes)(?:\/[^\s"'`)\]},;:]*)?/g, '[path]'],
   [/\b[A-Za-z]:\\(?:[^\s"'`\\]+\\?)+/g, '[path]'],
 ];

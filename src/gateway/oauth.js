@@ -1,16 +1,44 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  APPROVED_CLIENT_TTL_MS,
+  CODE_TTL_MS,
+  CODE_VERIFIER_RE,
+  HASH_RE,
+  MAX_CLIENTS,
+  MAX_PENDING,
+  MAX_TOKENS,
+  TICKET_TTL_MS,
+  UNAPPROVED_CLIENT_TTL_MS,
+  actorForRedirectUri,
+  appendRedirectParams,
+  consentCspHeader,
+  digest,
+  identify,
+  isClientId,
+  isValidCallerIdentity,
+  isValidLabelColorClaim,
+  isValidLabelNameClaim,
+  newClientId,
+  newConnectionId,
+  randomToken,
+  renderConsentPage,
+  sanitizeOwnerLabelInput,
+  validateNonce,
+  validateRedirectUri,
+  validateRegistrationMetadata,
+  validateState,
+} from './oauth-policy.js';
 
-const random = () => randomBytes(32).toString('base64url');
-export const digest = (s) => createHash('sha256').update(s).digest('base64url');
-const valid = (s) => typeof s === 'string' && /^[\w-]{43}$/.test(s);
-export function identify(uri) {
-  if (uri === 'https://claude.ai/api/mcp/auth_callback') return 'claude';
-  if (
-    /^https:\/\/chatgpt\.com\/(connector_platform_oauth_redirect|connector\/oauth\/[\w-]{1,150})$/.test(uri)
-  )
-    return 'dots';
-}
+export { digest, identify };
+
+const valid = (s) => typeof s === 'string' && HASH_RE.test(s);
+const safeEqual = (a, b) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+
 export async function body(req, max = 4 * 1024 * 1024) {
   const chunks = [];
   let length = 0;
@@ -21,35 +49,109 @@ export async function body(req, max = 4 * 1024 * 1024) {
   return Buffer.concat(chunks).toString();
 }
 
-// Only two known callback families. DCR identifiers are deterministic public
-// identifiers bound to the exact URI. No user-supplied callback fetching.
+const hasDuplicateParams = (params) => {
+  const seen = new Set();
+  for (const k of params.keys()) {
+    if (seen.has(k)) return true;
+    seen.add(k);
+  }
+  return false;
+};
+
+const GATEWAY_SCOPES = ['paseo', 'a1:read', 'a1:write'];
+const GRANULAR_SCOPES = new Set(['a1:read', 'a1:write']);
+
+function parseGatewayScopes(raw) {
+  if (raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string') return false;
+  const parts = raw.split(' ');
+  if (parts.some((s) => !s)) return false;
+  const unique = [...new Set(parts)];
+  if (unique.length === 1 && unique[0] === 'paseo') return ['paseo'];
+  if (unique.length > 0 && unique.every((s) => GRANULAR_SCOPES.has(s))) return unique;
+  return false;
+}
+
+function scopeAllows(granted, requested) {
+  const effective = Array.isArray(granted) && granted.length ? granted : ['paseo'];
+  if (effective.includes('paseo')) {
+    return requested.every((s) => s === 'paseo' || GRANULAR_SCOPES.has(s));
+  }
+  return requested.every((s) => effective.includes(s));
+}
+
+function loadStore(file) {
+  if (!existsSync(file)) return Object.create(null);
+  const raw = JSON.parse(readFileSync(file, 'utf8'));
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw Error('invalid token store');
+  }
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(raw)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw Error('invalid token store entry');
+    out[k] = v;
+  }
+  return out;
+}
+
+// Built-in OAuth 2.1 authorization server + resource server for direct gateway mode.
+// Supports generalized DCR (exact HTTPS + narrow RFC 8252 loopback with port),
+// explicit owner consent with per-connection display name/color, durable per-connection
+// IDs, PKCE S256, token refresh rotation with grace window, and RFC 7009 revocation.
+// Recognized callback families ('dots', 'claude') remain strictly verified by exact URI.
 export function oauth(
   origin,
   passwordHash,
   file,
-  { now = Date.now, refreshGraceMs = 60_000, targets = () => [] } = {}
+  {
+    now = Date.now,
+    refreshGraceMs = 60_000,
+    targets = () => [],
+    registerRateLimit = { windowMs: 3600_000, max: 60 },
+  } = {}
 ) {
   if (!valid(passwordHash) || !/^https:\/\/[a-z0-9.-]+$/.test(origin))
     throw Error('invalid issuer or verifier');
   const resource = origin + '/mcp';
-  const clients = new Map(),
+  const tickets = new Map(),
     grants = new Map();
-  const data = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  const data = loadStore(file);
+
+  const prune = (t = now()) => {
+    for (const k of Object.keys(data)) {
+      if (typeof data[k]?.until === 'number' && data[k].until <= t) delete data[k];
+    }
+  };
   const save = () => {
-    const t = now();
-    for (const [k, v] of Object.entries(data)) if (v.until <= t) delete data[k];
+    prune(now());
     writeFileSync(file + '.tmp', JSON.stringify(data), { mode: 0o600, flush: true });
     renameSync(file + '.tmp', file);
   };
-  const store = (map, value) => {
+  const storePending = (map, value, ttlMs) => {
     const t = now();
     for (const [k, v] of map) if (v.until <= t) map.delete(k);
-    if (map.size >= 512) throw Error('busy');
-    const key = random();
-    map.set(key, { ...value, until: t + 300000 });
+    if (map.size >= MAX_PENDING) throw Error('busy');
+    const key = randomToken();
+    map.set(key, { ...value, until: t + ttlMs });
     return key;
   };
+  const countKind = (predicate) => {
+    let n = 0;
+    for (const k of Object.keys(data)) if (predicate(data[k])) n++;
+    return n;
+  };
+  const getClient = (clientId) => {
+    if (!isClientId(clientId)) return null;
+    const key = 'client:' + clientId;
+    if (!Object.hasOwn(data, key)) return null;
+    const client = data[key];
+    if (client?.kind !== 'client' || client.until <= now()) return null;
+    return client;
+  };
+
   let failures = [];
+  let registrations = [];
+
   return async (req, res) => {
     const url = new URL(req.url, origin);
     res.setHeader('Cache-Control', 'no-store');
@@ -59,18 +161,40 @@ export function oauth(
       res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(msg));
       return null;
     };
-    const deny = () => json(400, { error: 'invalid_request' });
+    const deny = (error = 'invalid_request') => json(400, { error });
     if (url.origin !== origin || req.url.startsWith('//')) return deny();
+
     if (url.pathname === '/mcp') {
       const bearer = /^Bearer ([\w-]{43})$/i.exec(req.headers.authorization || '');
-      const token = bearer && data[digest(bearer[1])];
-      if (token?.kind === 'access' && token.until > now()) return token.actor;
+      const key = bearer ? digest(bearer[1]) : null;
+      const token = key && Object.hasOwn(data, key) ? data[key] : null;
+      if (
+        token?.kind === 'access' &&
+        token.until > now() &&
+        isValidCallerIdentity({ actor: token.actor, connectionId: token.connection_id }) &&
+        (token.connection_name === undefined || isValidLabelNameClaim(token.connection_name)) &&
+        (token.connection_color === undefined || isValidLabelColorClaim(token.connection_color))
+      ) {
+        const scopes =
+          Array.isArray(token.scopes) && token.scopes.length && !token.scopes.includes('paseo')
+            ? token.scopes
+            : undefined;
+        return {
+          actor: token.actor,
+          clientId: token.client_id,
+          ...(scopes ? { scopes } : {}),
+          ...(token.connection_id ? { connectionId: token.connection_id } : {}),
+          ...(token.connection_name ? { connectionName: token.connection_name } : {}),
+          ...(token.connection_color ? { connectionColor: token.connection_color } : {}),
+        };
+      }
       res.setHeader(
         'WWW-Authenticate',
         'Bearer resource_metadata="' + origin + '/.well-known/oauth-protected-resource/mcp"'
       );
       return json(401, { error: 'invalid_token' });
     }
+
     if (req.method === 'GET') {
       if (
         ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'].includes(
@@ -80,7 +204,7 @@ export function oauth(
         return json(200, {
           resource,
           authorization_servers: [origin],
-          scopes_supported: ['paseo'],
+          scopes_supported: GATEWAY_SCOPES,
           bearer_methods_supported: ['header'],
         });
       if (url.pathname === '/.well-known/oauth-authorization-server')
@@ -89,44 +213,74 @@ export function oauth(
           authorization_endpoint: origin + '/authorize',
           token_endpoint: origin + '/token',
           registration_endpoint: origin + '/register',
+          revocation_endpoint: origin + '/revoke',
           response_types_supported: ['code'],
           grant_types_supported: ['authorization_code', 'refresh_token'],
-          scopes_supported: ['paseo'],
+          scopes_supported: GATEWAY_SCOPES,
           authorization_response_iss_parameter_supported: true,
           code_challenge_methods_supported: ['S256'],
           token_endpoint_auth_methods_supported: ['none'],
+          revocation_endpoint_auth_methods_supported: ['none'],
         });
       if (url.pathname !== '/authorize') return json(404, { error: 'not_found' });
+      if (hasDuplicateParams(url.searchParams)) return deny();
+
       const p = Object.fromEntries(url.searchParams);
-      const actor = identify(p.redirect_uri);
+      if (typeof p.redirect_uri !== 'string' || validateRedirectUri(p.redirect_uri) !== p.redirect_uri) {
+        return deny();
+      }
+      let client = getClient(p.client_id);
+      if (client) {
+        // Strict exact string match against registered redirect_uris (never redirects on mismatch).
+        if (!client.redirect_uris.includes(p.redirect_uri)) return deny();
+      } else {
+        // Legacy compatibility: existing pre-registered ChatGPT/Claude connectors using digest(uri).
+        const legacyActor = identify(p.redirect_uri);
+        if (!legacyActor || p.client_id !== digest(p.redirect_uri)) return deny();
+        client = { client_id: p.client_id, redirect_uris: [p.redirect_uri], actor: legacyActor, legacy: true };
+      }
+
+      const state = validateState(p.state);
+      const nonce = validateNonce(p.nonce);
+      const parsedScopes = parseGatewayScopes(p.scope);
       if (
-        !actor ||
-        p.client_id !== digest(p.redirect_uri) ||
         p.response_type !== 'code' ||
         !valid(p.code_challenge) ||
         p.code_challenge_method !== 'S256' ||
         (p.resource && p.resource !== resource) ||
-        (p.scope && p.scope !== 'paseo') ||
-        !p.state ||
-        p.state.length > 2048
+        parsedScopes === false ||
+        !state ||
+        nonce === null
       )
         return deny();
-      const ticket = store(clients, {
-        client_id: p.client_id,
-        redirect_uri: p.redirect_uri,
-        state: p.state,
-        code_challenge: p.code_challenge,
-        actor,
-      });
+
+      const scopes = parsedScopes ?? ['paseo'];
+      // Capability is bound strictly to verified redirect URI, never client_name.
+      const actor = actorForRedirectUri(p.redirect_uri);
+      let ticket;
+      try {
+        ticket = storePending(
+          tickets,
+          {
+            client_id: client.client_id,
+            redirect_uri: p.redirect_uri,
+            state,
+            ...(nonce !== undefined ? { nonce } : {}),
+            code_challenge: p.code_challenge,
+            actor,
+            scopes,
+            claimed_name: client.client_name,
+          },
+          TICKET_TTL_MS
+        );
+      } catch {
+        return json(503, { error: 'temporarily_unavailable' });
+      }
+
       // no-referrer can turn the form POST's Origin into "null". Send only
       // the origin, never the authorization URL or its query parameters.
       res.setHeader('Referrer-Policy', 'strict-origin');
-      res.setHeader(
-        'Content-Security-Policy',
-        "default-src 'none'; form-action 'self' " +
-          new URL(p.redirect_uri).origin +
-          "; frame-ancestors 'none'; base-uri 'none'"
-      );
+      res.setHeader('Content-Security-Policy', consentCspHeader(p.redirect_uri));
       res.setHeader(
         'Set-Cookie',
         '__Host-paseo=' + ticket + '; Path=/; Max-Age=300; Secure; HttpOnly; SameSite=Strict'
@@ -134,39 +288,77 @@ export function oauth(
       res
         .writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
         .end(
-          '<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect to Paseo</title><h1>Paseo · ' +
-            (actor === 'dots' ? 'OpenAI' : 'Claude') +
-            '</h1><p>This lets the connector use the Paseo daemons behind this gateway (' +
-            targets().join(', ') +
-            '): read projects, workspaces, conversations and usage; start tasks, terminals and scripts; answer permission requests; control agents; and subscribe to events.</p>' +
-            '<p>Approve only a connection you started yourself. After 5 minutes you must start again from the original app.</p><form method="post" action="/approve"><input type="hidden" name="ticket" value="' +
-            ticket +
-            '"><label>Owner password <input name="password" type="password" required autocomplete="current-password"></label><button>Allow connection</button></form></html>'
+          renderConsentPage({
+            headingPrefix: 'Paseo',
+            actor,
+            claimedName: client.client_name,
+            redirectUri: p.redirect_uri,
+            targets: targets(),
+            scopes,
+            ticket,
+          })
         );
       return null;
     }
+
     if (req.method !== 'POST') return deny();
+
     if (url.pathname === '/register') {
-      const meta = JSON.parse(await body(req, 16384));
-      if (
-        !Array.isArray(meta.redirect_uris) ||
-        meta.redirect_uris.length !== 1 ||
-        typeof meta.redirect_uris[0] !== 'string' ||
-        !identify(meta.redirect_uris[0])
-      )
-        return deny();
-      return json(201, {
-        client_id: digest(meta.redirect_uris[0]),
-        redirect_uris: meta.redirect_uris,
+      const t = now();
+      if (registerRateLimit) {
+        registrations = registrations.filter((ts) => ts > t - registerRateLimit.windowMs);
+        if (registrations.length >= registerRateLimit.max) {
+          return json(429, { error: 'too_many_requests' });
+        }
+        registrations.push(t);
+      }
+      let meta;
+      try {
+        meta = JSON.parse(await body(req, 16384));
+      } catch {
+        return deny('invalid_client_metadata');
+      }
+      const checked = validateRegistrationMetadata(meta);
+      if (!checked.ok) return deny('invalid_client_metadata');
+      prune(t);
+      if (countKind((v) => v?.kind === 'client') >= MAX_CLIENTS) {
+        return json(503, { error: 'temporarily_unavailable' });
+      }
+      const client_id = newClientId();
+      const issuedAt = Math.floor(t / 1000);
+      const record = {
+        kind: 'client',
+        client_id,
+        client_id_issued_at: issuedAt,
+        redirect_uris: checked.value.redirect_uris,
+        ...(checked.value.client_name ? { client_name: checked.value.client_name } : {}),
+        actor: checked.value.actor,
         token_endpoint_auth_method: 'none',
-        grant_types: ['authorization_code', 'refresh_token'],
-        response_types: ['code'],
-        scope: 'paseo',
+        grant_types: checked.value.grant_types,
+        response_types: checked.value.response_types,
+        created_at: t,
+        until: t + UNAPPROVED_CLIENT_TTL_MS,
+      };
+      data['client:' + client_id] = record;
+      save();
+      return json(201, {
+        client_id,
+        client_id_issued_at: issuedAt,
+        redirect_uris: record.redirect_uris,
+        ...(record.client_name ? { client_name: record.client_name } : {}),
+        token_endpoint_auth_method: 'none',
+        grant_types: record.grant_types,
+        response_types: record.response_types,
+        scope: GATEWAY_SCOPES.join(' '),
       });
     }
-    const p = Object.fromEntries(new URLSearchParams(await body(req, 16384)));
+
+    const formParams = new URLSearchParams(await body(req, 16384));
+    if (hasDuplicateParams(formParams)) return deny();
+    const p = Object.fromEntries(formParams);
+
     if (url.pathname === '/approve') {
-      const info = clients.get(p.ticket);
+      const info = typeof p.ticket === 'string' ? tickets.get(p.ticket) : undefined;
       if (!info || info.until <= now()) {
         res
           .writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
@@ -184,43 +376,122 @@ export function oauth(
           );
         return null;
       }
+      if (p.decision === 'deny') {
+        tickets.delete(p.ticket);
+        res.writeHead(303, {
+          Location: appendRedirectParams(info.redirect_uri, {
+            error: 'access_denied',
+            state: info.state,
+            iss: origin,
+          }),
+        }).end();
+        return null;
+      }
       failures = failures.filter((t) => t > now() - 60000);
       if (failures.length >= 10) return json(429, { error: 'slow_down' });
-      if (!timingSafeEqual(Buffer.from(digest(p.password || '')), Buffer.from(passwordHash))) {
+      if (!safeEqual(digest(p.password || ''), passwordHash)) {
         failures.push(now());
         res
           .writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
           .end('The password does not match. Go back and try again.');
         return null;
       }
-      clients.delete(p.ticket);
-      const redirect = new URL(info.redirect_uri);
-      redirect.search = new URLSearchParams({ code: store(grants, info), state: info.state, iss: origin });
-      res.writeHead(303, { Location: redirect.href }).end();
+      const ownerLabel = sanitizeOwnerLabelInput(p);
+      if (!ownerLabel.ok) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }).end(ownerLabel.error);
+        return null;
+      }
+      tickets.delete(p.ticket);
+      const connection_id = newConnectionId();
+      const clientKey = 'client:' + info.client_id;
+      if (Object.hasOwn(data, clientKey) && data[clientKey]?.kind === 'client') {
+        data[clientKey].until = now() + APPROVED_CLIENT_TTL_MS;
+        save();
+      }
+      let code;
+      try {
+        code = storePending(
+          grants,
+          {
+            ...info,
+            connection_id,
+            ...(ownerLabel.value.name ? { connection_name: ownerLabel.value.name } : {}),
+            ...(ownerLabel.value.color ? { connection_color: ownerLabel.value.color } : {}),
+          },
+          CODE_TTL_MS
+        );
+      } catch {
+        return json(503, { error: 'temporarily_unavailable' });
+      }
+      res.writeHead(303, {
+        Location: appendRedirectParams(info.redirect_uri, {
+          code,
+          state: info.state,
+          iss: origin,
+        }),
+      }).end();
       return null;
     }
-    if (
-      url.pathname !== '/token' ||
-      (p.resource && p.resource !== resource) ||
-      (p.scope && p.scope !== 'paseo')
-    )
-      return deny();
+
+    if (url.pathname === '/revoke') {
+      if (!isClientId(p.client_id) || typeof p.token !== 'string' || !p.token) return deny();
+      const key = digest(p.token);
+      if (Object.hasOwn(data, key)) {
+        const rec = data[key];
+        if ((rec?.kind === 'access' || rec?.kind === 'refresh') && rec.client_id === p.client_id) {
+          delete data[key];
+          // Revoking a connection's refresh token invalidates active tokens for that same connection only.
+          if (rec.kind === 'refresh' && rec.connection_id) {
+            for (const otherKey of Object.keys(data)) {
+              const other = data[otherKey];
+              if (
+                (other?.kind === 'access' || other?.kind === 'refresh') &&
+                other.client_id === p.client_id &&
+                other.connection_id === rec.connection_id
+              ) {
+                delete data[otherKey];
+              }
+            }
+          }
+          save();
+        }
+      }
+      return json(200, {});
+    }
+
+    if (url.pathname !== '/token' || (p.resource && p.resource !== resource)) return deny();
+
+    const requestedScopes = parseGatewayScopes(p.scope);
+    if (requestedScopes === false) return deny('invalid_scope');
+
     let grant;
     if (p.grant_type === 'authorization_code') {
-      grant = grants.get(p.code);
+      grant = typeof p.code === 'string' ? grants.get(p.code) : undefined;
       if (
         !grant ||
         grant.redirect_uri !== p.redirect_uri ||
-        !/^[\w.~-]{43,128}$/.test(p.code_verifier || '') ||
-        grant.code_challenge !== digest(p.code_verifier)
+        !CODE_VERIFIER_RE.test(p.code_verifier || '') ||
+        !safeEqual(digest(p.code_verifier), grant.code_challenge)
       )
-        return deny();
+        return deny('invalid_grant');
     } else if (p.grant_type === 'refresh_token' && valid(p.refresh_token)) {
-      grant = data[digest(p.refresh_token)];
-      if (grant?.kind !== 'refresh') return deny();
+      const key = digest(p.refresh_token);
+      grant = Object.hasOwn(data, key) ? data[key] : undefined;
+      if (grant?.kind !== 'refresh') return deny('invalid_grant');
     } else return deny();
+
     const t = now();
-    if (grant.until <= t || grant.client_id !== p.client_id) return deny();
+    if (grant.until <= t || grant.client_id !== p.client_id) return deny('invalid_grant');
+
+    const grantedScopes = Array.isArray(grant.scopes) && grant.scopes.length ? grant.scopes : ['paseo'];
+    const scopes = requestedScopes ?? grantedScopes;
+    if (!scopeAllows(grantedScopes, scopes)) return deny('invalid_scope');
+
+    prune(t);
+    if (countKind((v) => v?.kind === 'access' || v?.kind === 'refresh') >= MAX_TOKENS) {
+      return json(503, { error: 'temporarily_unavailable' });
+    }
+
     if (grant.kind === 'refresh') {
       const oldKey = digest(p.refresh_token);
       if (refreshGraceMs > 0) data[oldKey].until = Math.min(data[oldKey].until, t + refreshGraceMs);
@@ -228,12 +499,31 @@ export function oauth(
     } else {
       grants.delete(p.code);
     }
-    const access_token = random(),
-      refresh_token = random();
-    const base = { actor: grant.actor, client_id: grant.client_id };
+
+    const clientKey = 'client:' + grant.client_id;
+    if (Object.hasOwn(data, clientKey) && data[clientKey]?.kind === 'client') {
+      data[clientKey].until = t + APPROVED_CLIENT_TTL_MS;
+    }
+
+    const access_token = randomToken(),
+      refresh_token = randomToken();
+    const base = {
+      actor: grant.actor,
+      client_id: grant.client_id,
+      scopes,
+      ...(grant.connection_id ? { connection_id: grant.connection_id } : {}),
+      ...(grant.connection_name ? { connection_name: grant.connection_name } : {}),
+      ...(grant.connection_color ? { connection_color: grant.connection_color } : {}),
+    };
     data[digest(access_token)] = { ...base, kind: 'access', until: t + 3600000 };
     data[digest(refresh_token)] = { ...base, kind: 'refresh', until: t + 30 * 86400000 };
     save();
-    return json(200, { access_token, refresh_token, token_type: 'Bearer', expires_in: 3600, scope: 'paseo' });
+    return json(200, {
+      access_token,
+      refresh_token,
+      token_type: 'Bearer',
+      expires_in: 3600,
+      scope: scopes.join(' '),
+    });
   };
 }

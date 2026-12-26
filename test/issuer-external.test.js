@@ -139,8 +139,8 @@ for (const [actor, redirect_uri] of [
     assert.equal(jwks.keys.length, 1);
     assert.equal(jwks.keys[0].d, undefined, 'JWKS must be public keys only');
 
-    // DCR only accepts the supported assistant callbacks.
-    for (const bad of [redirect_uri + '.evil', 'https://evil.example/cb', 'http://localhost/cb'])
+    // DCR rejects non-HTTPS/non-loopback, portless loopback, custom schemes and wildcards.
+    for (const bad of ['http://evil.example/cb', 'http://localhost/cb', 'myapp://cb', 'https://*.example/cb'])
       assert.equal(
         (await p.ic('/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ redirect_uris: [bad] }) })).status,
         400

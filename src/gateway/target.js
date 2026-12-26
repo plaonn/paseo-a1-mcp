@@ -9,6 +9,7 @@ import { Attention, ATTENTION_EVENT, eventIdFor } from '../attention/core.js';
 import { ThreadWatch, THREAD_EVENT, THREAD_WATCH, threadTurnEventId, threadQuestionEventId } from '../thread-watch/core.js';
 import { UsageLookup } from '../usage/core.js';
 import { digest } from './oauth.js';
+import { isValidCallerIdentity } from './oauth-policy.js';
 import {
   canonicalizeJson,
   listProfiles,
@@ -86,10 +87,10 @@ async function models(c, provider) {
     fail('unknown_provider');
   return (await c.providers.listModels(provider)).models.map((m) => provider + '/' + m.id);
 }
-export function targetService({ name, server, dir, actor, hostCacheBinary }, daemon, deps = {}) {
-  if (!actors.includes(actor)) throw Error('untrusted actor');
-  const base = join(dir, actor, name);
-  const scope = actor + '/' + name;
+export function targetService({ name, server, dir, actor, connectionId, hostCacheBinary }, daemon, deps = {}) {
+  if (!isValidCallerIdentity({ actor, connectionId })) throw Error('untrusted actor');
+  const base = actor === 'client' ? join(dir, 'connections', connectionId, name) : join(dir, actor, name);
+  const scope = actor === 'client' ? 'connection/' + connectionId + '/' + name : actor + '/' + name;
   const allowAgents = new Set();
   const allowedHosts = deps.allowedHosts ?? new Set(actor === 'dots' ? ['connectors.api.openai.com'] : []);
   const shared = {
@@ -430,7 +431,13 @@ export function targetService({ name, server, dir, actor, hostCacheBinary }, dae
       let wantedLabel = null;
       let labelUnavailable = false;
       if (hasProject) {
-        if (labelContext?.version === 1 && labelContext.actor === actor && labelContext.state === 'ready') wantedLabel = labelContext.value;
+        if (
+          labelContext?.version === 1 &&
+          labelContext.actor === actor &&
+          (actor !== 'client' || labelContext.connectionId === connectionId) &&
+          labelContext.state === 'ready'
+        )
+          wantedLabel = labelContext.value;
         else labelUnavailable = true;
       }
       const claim = await creation.reserve(a.request_id, {

@@ -10,6 +10,11 @@ import { loadSettings } from './settings.js';
 import { LABEL_COLORS, DEFAULT_LABELS, LabelDefaults } from './labels.js';
 import { profileIdSchema, profileOverridesSchema } from './profiles.js';
 import { oauth, body } from './oauth.js';
+import {
+  CONNECTION_ID_RE,
+  DEFAULT_CLIENT_LABEL,
+  isValidCallerIdentity,
+} from './oauth-policy.js';
 import { externalAuth } from './external-auth.js';
 import { mcpServer, wrap } from '../events/mcp.js';
 import { RpcError } from '../events/base.js';
@@ -219,12 +224,22 @@ const methods = {
 
 const DOTS_ONLY_METHODS = new Set(['watch_thread', 'unwatch_thread']);
 
-// scopes === undefined means an unrestricted caller (the built-in OAuth, or the worker which
-// trusts its mTLS gateway). Otherwise reads need a1:read and writes need a1:write.
-export function surface(actor, dispatch, { scopes } = {}) {
-  if (!actors.includes(actor)) throw Error('untrusted actor');
+// scopes === undefined means an unrestricted caller (the built-in OAuth with legacy 'paseo'
+// scope, or the worker which trusts its mTLS gateway). Otherwise reads need a1:read and writes
+// need a1:write. Caller may be a legacy actor string ('dots' | 'claude') or a caller identity
+// object { actor, connectionId?, connectionName?, connectionColor? }.
+export function surface(callerOrActor, dispatch, { scopes } = {}) {
+  const caller = typeof callerOrActor === 'string' ? { actor: callerOrActor } : (callerOrActor ?? {});
+  const { actor, connectionId, connectionName, connectionColor } = caller;
+  if (!isValidCallerIdentity({ actor, connectionId })) throw Error('untrusted actor');
   const target = z.enum(targetNames());
   const may = (scope) => !scopes || scopes.includes(scope);
+  const identity = {
+    actor,
+    ...(connectionId ? { connectionId } : {}),
+    ...(connectionName ? { connectionName } : {}),
+    ...(connectionColor ? { connectionColor } : {}),
+  };
   const tools = Object.entries(methods)
     .filter(([name]) => actor === 'dots' || !DOTS_ONLY_METHODS.has(name))
     .filter(([, [, , write]]) => may(write ? 'a1:write' : 'a1:read'))
@@ -249,7 +264,7 @@ export function surface(actor, dispatch, { scopes } = {}) {
         const parsed = schema.safeParse(input);
         if (!parsed.success) throw new ToolError('invalid_argument', 'Invalid or missing parameter');
         const { target, ...a } = parsed.data;
-        const out = await dispatch({ actor, target, method: name, args: a });
+        const out = await dispatch({ ...identity, target, method: name, args: a });
         return target !== undefined ? { ...out, target } : out;
       }),
     };
@@ -258,7 +273,7 @@ export function surface(actor, dispatch, { scopes } = {}) {
     actor === 'dots' && may('a1:read') ? targetNames().flatMap((t) => topics.map((topic) => event(t, topic))) : [];
   function change(method, args) {
     if (!definitions.some((d) => d.name === args?.name)) throw new RpcError(-32602, 'unknown event');
-    return dispatch({ actor, target: args.name.split('.').at(-1), method, args });
+    return dispatch({ ...identity, target: args.name.split('.').at(-1), method, args });
   }
   const events = {
     definitions,
@@ -276,11 +291,16 @@ export function gateway(auth, dispatch) {
         return res.writeHead(403).end();
       const caller = await auth(req, res);
       if (!caller) return;
-      const { actor, scopes } = typeof caller === 'string' ? { actor: caller } : caller;
+      const { actor, scopes, connectionId, connectionName, connectionColor } =
+        typeof caller === 'string' ? { actor: caller } : caller;
       if (req.method !== 'POST') return res.writeHead(405, { Allow: 'POST' }).end();
       const message = JSON.parse(await body(req, MAX_REQUEST_BYTES));
       if (!message || Array.isArray(message)) return res.writeHead(400).end();
-      const { tools, events } = surface(actor, dispatch, { scopes });
+      const { tools, events } = surface(
+        { actor, connectionId, connectionName, connectionColor },
+        dispatch,
+        { scopes }
+      );
       const server = mcpServer(events, 'paseo', tools, {});
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -338,10 +358,13 @@ export function workerForward({ host, port, servername, target }, baseDir) {
       request.end(JSON.stringify(msg));
     });
 }
-export function localTargets(config, { stateDir = 'state' } = {}) {
+export function localTargets(config, { stateDir = 'state', maxConnections = 256 } = {}) {
   const routes = new Map();
+  const daemons = new Map();
+  const connectionServices = new Map();
   for (const [name, opts] of Object.entries(config)) {
     const daemon = daemonFor(name, opts.password);
+    daemons.set(name, { opts, daemon });
     for (const actor of actors) {
       const service = targetService({ ...opts, name, actor, dir: stateDir }, daemon);
       routes.set(actor + '/' + name, service);
@@ -356,8 +379,42 @@ export function localTargets(config, { stateDir = 'state' } = {}) {
       setTimeout(loop, 5000).unref();
     }
   }
-  return async ({ actor, target, method, args, labelContext }) => {
-    if (!actors.includes(actor) || !Object.hasOwn(ports, target)) throw Error();
+  const connectionLoop = async () => {
+    for (const service of [...connectionServices.values()]) {
+      try {
+        await service.tick();
+      } catch {
+        console.error('Monitor unavailable');
+      }
+    }
+    setTimeout(connectionLoop, 5000).unref();
+  };
+  setTimeout(connectionLoop, 5000).unref();
+
+  return async ({ actor, connectionId, target, method, args, labelContext }) => {
+    if (!isValidCallerIdentity({ actor, connectionId }) || !Object.hasOwn(ports, target)) throw Error();
+    if (actor === 'client') {
+      const key = connectionId + '/' + target;
+      let service = connectionServices.get(key);
+      if (!service) {
+        if (connectionServices.size >= maxConnections) {
+          const [oldestKey, oldestService] = connectionServices.entries().next().value;
+          connectionServices.delete(oldestKey);
+          oldestService.close().catch(() => {});
+        }
+        const entry = daemons.get(target);
+        if (!entry) throw Error();
+        service = targetService(
+          { ...entry.opts, name: target, actor: 'client', connectionId, dir: stateDir },
+          entry.daemon
+        );
+        connectionServices.set(key, service);
+      } else {
+        connectionServices.delete(key);
+        connectionServices.set(key, service);
+      }
+      return service.run(method, args, labelContext);
+    }
     const service = routes.get(actor + '/' + target);
     if (!service) throw Error();
     return service.run(method, args, labelContext);
@@ -365,24 +422,125 @@ export function localTargets(config, { stateDir = 'state' } = {}) {
 }
 
 // Only the authenticated gateway chooses this envelope. It is never part of the MCP tool input.
-const labelContextSchema = z.discriminatedUnion('state', [
-  z.strictObject({ version: z.literal(1), actor: z.enum(actors), state: z.literal('ready'), value: z.strictObject({ name: z.string().min(1).max(64).refine(v => v === v.replace(/\s+/g, ' ').trim() && !/[\u0000-\u001f\u007f]/.test(v)), color: z.enum(LABEL_COLORS) }) }),
-  z.strictObject({ version: z.literal(1), actor: z.enum(actors), state: z.literal('skipped'), reason: z.enum(['default_unavailable', 'unsupported_protocol']) }),
-]);
+const labelActorSchema = z.enum(['dots', 'claude', 'client']);
+const labelConnectionIdSchema = z.string().regex(CONNECTION_ID_RE);
+const labelContextSchema = z
+  .discriminatedUnion('state', [
+    z.strictObject({
+      version: z.literal(1),
+      actor: labelActorSchema,
+      connectionId: labelConnectionIdSchema.optional(),
+      state: z.literal('ready'),
+      value: z.strictObject({
+        name: z
+          .string()
+          .min(1)
+          .max(64)
+          .refine((v) => v === v.replace(/\s+/g, ' ').trim() && !/[\u0000-\u001f\u007f]/.test(v)),
+        color: z.enum(LABEL_COLORS),
+      }),
+    }),
+    z.strictObject({
+      version: z.literal(1),
+      actor: labelActorSchema,
+      connectionId: labelConnectionIdSchema.optional(),
+      state: z.literal('skipped'),
+      reason: z.enum(['default_unavailable', 'unsupported_protocol']),
+    }),
+  ])
+  .superRefine((val, ctx) => {
+    if (val.actor === 'client' && !val.connectionId) {
+      ctx.addIssue({ code: 'custom', message: 'client labelContext requires connectionId' });
+    }
+    if (val.actor !== 'client' && val.connectionId !== undefined) {
+      ctx.addIssue({ code: 'custom', message: 'legacy actor labelContext must not carry connectionId' });
+    }
+  });
 
 export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker, workerTarget }) {
-  const defaults = Object.fromEntries(actors.map(actor => [actor, new LabelDefaults(join(stateDir, actor, 'workspace-label-default.json'), workspaceLabels[actor] ?? DEFAULT_LABELS[actor])]));
+  const defaults = Object.fromEntries(
+    actors.map((actor) => [
+      actor,
+      new LabelDefaults(join(stateDir, actor, 'workspace-label-default.json'), workspaceLabels[actor] ?? DEFAULT_LABELS[actor]),
+    ])
+  );
   const isRejectedMethod = (e) => e?.workerStatus === 400;
-  async function remoteLabelProtocol(actor, target) {
+
+  // Resolves the LabelDefaults store for this caller:
+  // - Legacy callers without connectionId use actor-scoped state/<actor>/workspace-label-default.json.
+  // - Connection-scoped callers use state/connections/<connectionId>/workspace-label-default.json.
+  //   If that file does not exist yet: owner-chosen approval name/color takes priority; otherwise
+  //   recognized actors fall back read-only to the existing actor default (fail closed if corrupt)
+  //   without silently mutating legacy actor defaults; generic clients default to 'A1 · MCP' (blue).
+  function labelStoreFor(msg) {
+    if (!msg.connectionId) {
+      return { store: defaults[msg.actor], scope: 'actor_gateway' };
+    }
+    const connFile = join(stateDir, 'connections', msg.connectionId, 'workspace-label-default.json');
+    const baseColor =
+      msg.connectionColor ??
+      workspaceLabels[msg.actor]?.color ??
+      DEFAULT_LABELS[msg.actor]?.color ??
+      DEFAULT_CLIENT_LABEL.color;
+    let fallback;
+    if (msg.connectionName) {
+      fallback = { name: msg.connectionName, color: baseColor };
+    } else if (actors.includes(msg.actor)) {
+      const legacy = defaults[msg.actor].get().value;
+      fallback = { name: legacy.name, color: msg.connectionColor ?? legacy.color };
+    } else {
+      fallback = { name: DEFAULT_CLIENT_LABEL.name, color: baseColor };
+    }
+    return {
+      store: new LabelDefaults(connFile, fallback),
+      scope: 'connection_gateway',
+      connection_id: msg.connectionId,
+    };
+  }
+
+  function workerPayload(msg, extra = {}) {
+    return {
+      actor: msg.actor,
+      ...(msg.actor === 'client' ? { connectionId: msg.connectionId } : {}),
+      target: msg.target,
+      method: msg.method,
+      args: msg.args,
+      ...extra,
+    };
+  }
+
+  async function callWorker(msg, extra) {
+    try {
+      return await worker(workerPayload(msg, extra));
+    } catch (e) {
+      if (msg.actor === 'client' && isRejectedMethod(e)) {
+        throw new ToolError('unsupported', 'Worker does not support general OAuth clients; update the worker');
+      }
+      throw e;
+    }
+  }
+
+  async function remoteLabelProtocol(msg) {
+    const probe = (method) =>
+      worker({
+        actor: msg.actor,
+        ...(msg.actor === 'client' ? { connectionId: msg.connectionId } : {}),
+        target: msg.target,
+        method,
+        args: {},
+      });
     let capability;
     try {
-      capability = await worker({ actor, target, method: 'workspace_label_protocol', args: {} });
+      capability = await probe('workspace_label_protocol');
     } catch (e) {
       if (!isRejectedMethod(e)) throw e;
+      if (msg.actor === 'client') {
+        throw new ToolError('unsupported', 'Worker does not support general OAuth clients; update the worker');
+      }
       // Verified pre-label official worker (A1 0.5.0) rejects both methods with HTTP 400.
       // An incompatible intermediate worker with its own per-target defaults responds to get_workspace_label_default.
       try {
-        await worker({ actor, target, method: 'get_workspace_label_default', args: {} });
+        await probe('get_workspace_label_default');
         return 'incompatible';
       } catch (e2) {
         if (isRejectedMethod(e2)) return 'pre_label';
@@ -390,45 +548,70 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker,
         throw e2;
       }
     }
+    if (msg.actor === 'client' && capability?.connection_clients !== true) return 'incompatible';
     return capability?.workspace_label_protocol === 1 ? 'v1' : 'incompatible';
   }
+
   return async (msg) => {
-    if (!actors.includes(msg.actor)) throw new ToolError('unauthorized', 'Unknown actor');
-    const store = defaults[msg.actor];
-    if (msg.method === 'get_workspace_label_default') return { ...store.get(), scope: 'actor_gateway' };
-    if (msg.method === 'set_workspace_label_default') return { ...store.set(msg.args), scope: 'actor_gateway' };
+    if (!isValidCallerIdentity({ actor: msg.actor, connectionId: msg.connectionId })) {
+      throw new ToolError('unauthorized', 'Unknown actor');
+    }
+    if (msg.method === 'get_workspace_label_default') {
+      const { store, scope, connection_id } = labelStoreFor(msg);
+      return { ...store.get(), scope, ...(connection_id ? { connection_id } : {}) };
+    }
+    if (msg.method === 'set_workspace_label_default') {
+      const { store, scope, connection_id } = labelStoreFor(msg);
+      return { ...store.set(msg.args), scope, ...(connection_id ? { connection_id } : {}) };
+    }
     const remote = Boolean(worker && msg.target === workerTarget);
     if (msg.method !== 'create_task') {
       if (!remote) return local(msg);
       if (msg.method === 'list_workspaces') {
         if (msg.args?.label !== undefined) {
-          try { return await worker(msg); }
+          try { return await callWorker(msg); }
           catch (e) {
             if (e instanceof ToolError && e.code === 'invalid_argument') {
-              const proto = await remoteLabelProtocol(msg.actor, msg.target);
+              const proto = await remoteLabelProtocol(msg);
               if (proto === 'pre_label') throw new ToolError('unsupported', 'worker does not support workspace labels');
             }
             throw e;
           }
         }
-        const res = await worker(msg);
+        const res = await callWorker(msg);
         if (Array.isArray(res?.workspaces)) {
           return { ...res, workspaces: res.workspaces.map((w) => (Object.hasOwn(w, 'labels') ? w : { ...w, labels: null })) };
         }
         return res;
       }
-      return worker(msg);
+      return callWorker(msg);
     }
     const isNewWorkspace = Boolean(msg.args?.project_id) && !msg.args?.workspace_id;
-    if (!isNewWorkspace) return remote ? worker(msg) : local(msg);
+    if (!isNewWorkspace) return remote ? callWorker(msg) : local(msg);
     let labelContext;
-    try { labelContext = { version: 1, actor: msg.actor, state: 'ready', value: store.get().value }; }
-    catch { labelContext = { version: 1, actor: msg.actor, state: 'skipped', reason: 'default_unavailable' }; }
+    try {
+      const { store } = labelStoreFor(msg);
+      labelContext = {
+        version: 1,
+        actor: msg.actor,
+        ...(msg.actor === 'client' ? { connectionId: msg.connectionId } : {}),
+        state: 'ready',
+        value: store.get().value,
+      };
+    } catch {
+      labelContext = {
+        version: 1,
+        actor: msg.actor,
+        ...(msg.actor === 'client' ? { connectionId: msg.connectionId } : {}),
+        state: 'skipped',
+        reason: 'default_unavailable',
+      };
+    }
     if (!remote) return local({ ...msg, labelContext });
-    const proto = await remoteLabelProtocol(msg.actor, msg.target);
-    if (proto === 'v1') return worker({ ...msg, labelContext });
+    const proto = await remoteLabelProtocol(msg);
+    if (proto === 'v1') return callWorker(msg, { labelContext });
     if (proto === 'incompatible') throw new ToolError('unsupported', 'Worker uses an incompatible workspace label protocol; update the worker');
-    const out = await worker(msg);
+    const out = await callWorker(msg);
     if (out && typeof out === 'object') {
       return {
         ...out,
@@ -443,22 +626,42 @@ export function gatewayDispatch({ stateDir, workspaceLabels = {}, local, worker,
 }
 
 export async function handleWorkerCall(msg, target, local) {
-  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.target !== target || !actors.includes(msg.actor) || typeof msg.method !== 'string' || !msg.args || typeof msg.args !== 'object' || Array.isArray(msg.args)) throw Error('invalid worker request');
+  if (
+    !msg ||
+    typeof msg !== 'object' ||
+    Array.isArray(msg) ||
+    msg.target !== target ||
+    !isValidCallerIdentity({ actor: msg.actor, connectionId: msg.connectionId }) ||
+    (msg.actor !== 'client' && msg.connectionId !== undefined) ||
+    typeof msg.method !== 'string' ||
+    !msg.args ||
+    typeof msg.args !== 'object' ||
+    Array.isArray(msg.args)
+  )
+    throw Error('invalid worker request');
+  const baseKeys = msg.actor === 'client' ? ['actor', 'connectionId', 'target', 'method', 'args'] : ['actor', 'target', 'method', 'args'];
   if (msg.method === 'workspace_label_protocol') {
-    if (Object.keys(msg).some(k => !['actor', 'target', 'method', 'args'].includes(k)) || !msg.args || Object.keys(msg.args).length) throw Error('invalid protocol request');
-    return { workspace_label_protocol: 1 };
+    if (Object.keys(msg).some((k) => !baseKeys.includes(k)) || Object.keys(msg.args).length)
+      throw Error('invalid protocol request');
+    return { workspace_label_protocol: 1, connection_clients: true };
   }
-  if (Object.keys(msg).some(k => !['actor', 'target', 'method', 'args', 'labelContext'].includes(k))) throw Error('invalid worker request');
-  if (['get_workspace_label_default', 'set_workspace_label_default'].includes(msg.method)) throw Error('gateway-only method');
+  const allowedKeys = [...baseKeys, 'labelContext'];
+  if (Object.keys(msg).some((k) => !allowedKeys.includes(k))) throw Error('invalid worker request');
+  if (['get_workspace_label_default', 'set_workspace_label_default'].includes(msg.method))
+    throw Error('gateway-only method');
   let labelContext;
   if (msg.labelContext !== undefined) {
     if (msg.method !== 'create_task') throw Error('invalid label context');
     labelContext = labelContextSchema.parse(msg.labelContext);
     if (labelContext.actor !== msg.actor) throw Error('actor mismatch');
+    if (msg.actor === 'client' && labelContext.connectionId !== msg.connectionId) throw Error('connection mismatch');
   }
-  const { tools, events } = surface(msg.actor, m => local({ ...m, labelContext }));
+  const { tools, events } = surface(
+    { actor: msg.actor, ...(msg.actor === 'client' ? { connectionId: msg.connectionId } : {}) },
+    (m) => local({ ...m, labelContext })
+  );
   if (['subscribe', 'unsubscribe'].includes(msg.method)) return events[msg.method](msg.args);
-  const tool = tools.find(t => t.name === msg.method);
+  const tool = tools.find((t) => t.name === msg.method);
   if (!tool) throw Error('unknown method');
   const result = await tool.handler({ ...msg.args, target });
   if (result.isError) throw new ToolError(result.structuredContent.error.code, result.structuredContent.error.message);

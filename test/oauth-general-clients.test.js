@@ -1,0 +1,806 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SignJWT, generateKeyPair } from 'jose';
+import { oauth, digest } from '../src/gateway/oauth.js';
+import {
+  APPROVED_CLIENT_TTL_MS,
+  MAX_CLIENTS,
+  UNAPPROVED_CLIENT_TTL_MS,
+  isConnectionId,
+} from '../src/gateway/oauth-policy.js';
+import { externalAuth, loadExternalSettings } from '../src/gateway/external-auth.js';
+import { gateway, gatewayDispatch, handleWorkerCall, surface } from '../src/gateway/server.js';
+import { configureTargets, targetService } from '../src/gateway/target.js';
+import { DEFAULT_LABELS, LabelDefaults } from '../src/gateway/labels.js';
+import { createIssuer } from '../src/issuer/server.js';
+import { loadConfig } from '../src/config.js';
+import { Daemon } from '../src/daemon.js';
+import { ToolError } from '../src/tools.js';
+import { redact } from '../src/redact.js';
+import { FakeDaemon } from './fake-daemon.mjs';
+
+configureTargets({ alpha: 6767 });
+
+const ISSUER = 'https://issuer.example.com';
+const GATEWAY_ORIGIN = 'https://a1.example.com';
+const RESOURCE_A1 = 'https://a1.example.com/mcp';
+const RESOURCE_OTHER = 'https://other.example.com/mcp';
+const CHATGPT = 'https://chatgpt.com/connector_platform_oauth_redirect';
+const CLAUDE = 'https://claude.ai/api/mcp/auth_callback';
+const PROJECT = 'prj_alpha00001';
+
+function temp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'paseo-oauth-gen-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function startBuiltIn(t, { clock = { t: Date.parse('2026-12-26T10:00:00Z') }, dispatch, registerRateLimit = false, tokensFile } = {}) {
+  const dir = temp(t);
+  const file = tokensFile ?? join(dir, 'tokens.json');
+  const calls = [];
+  const server = gateway(
+    oauth(GATEWAY_ORIGIN, digest('fixture-pass'), file, {
+      now: () => clock.t,
+      targets: () => ['alpha'],
+      registerRateLimit,
+    }),
+    dispatch ?? (async (m) => {
+      calls.push(m);
+      return { actor: m.actor, connectionId: m.connectionId ?? null, method: m.method };
+    })
+  );
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const call = (path, opts = {}) => fetch(base + path, { redirect: 'manual', ...opts });
+  const form = (path, p, headers) => call(path, { method: 'POST', headers, body: new URLSearchParams(p) });
+  const mcp = (token, method, params = {}) =>
+    call('/mcp', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        ...(token ? { authorization: 'Bearer ' + token } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+  async function approveFlow({ client_id, redirect_uri, scope, nonce, password = 'fixture-pass', connection_name, connection_color, decision }) {
+    const code_verifier = 'v'.repeat(44);
+    const q = {
+      response_type: 'code',
+      client_id,
+      redirect_uri,
+      code_challenge: digest(code_verifier),
+      code_challenge_method: 'S256',
+      state: 'st-gen',
+    };
+    if (scope) q.scope = scope;
+    if (nonce !== undefined) q.nonce = nonce;
+    const page = await call('/authorize?' + new URLSearchParams(q));
+    if (page.status !== 200) return { page };
+    const html = await page.text();
+    const cookie = page.headers.get('set-cookie').split(';')[0];
+    const ticket = cookie.split('=')[1];
+    const bodyParams = { ticket, password };
+    if (connection_name !== undefined) bodyParams.connection_name = connection_name;
+    if (connection_color !== undefined) bodyParams.connection_color = connection_color;
+    if (decision !== undefined) bodyParams.decision = decision;
+    const approve = await form('/approve', bodyParams, { origin: GATEWAY_ORIGIN, cookie });
+    if (approve.status !== 303) return { page, html, approve };
+    const loc = new URL(approve.headers.get('location'));
+    const code = loc.searchParams.get('code');
+    if (!code) return { page, html, approve, loc };
+    const tokRes = await form('/token', {
+      grant_type: 'authorization_code',
+      code,
+      client_id,
+      redirect_uri,
+      code_verifier,
+    });
+    return { page, html, approve, loc, tokRes, tokens: tokRes.status === 200 ? await tokRes.json() : null };
+  }
+  return { dir, file, base, call, form, mcp, approveFlow, calls, clock };
+}
+
+async function startSplit(t, { clock = { t: Date.parse('2026-12-26T10:00:00Z') }, dispatch, issuerDir } = {}) {
+  const dir = temp(t);
+  const stateDir = issuerDir ?? join(dir, 'issuer');
+  const issuer = await createIssuer(
+    {
+      issuer: ISSUER,
+      access_token_ttl_seconds: 900,
+      resources: [
+        { uri: RESOURCE_A1, name: 'Paseo A1', scopes: ['a1:read', 'a1:write'] },
+        { uri: RESOURCE_OTHER, name: 'Other', scopes: ['other:use'] },
+      ],
+    },
+    { dir: stateDir, ownerHash: digest('fixture-pass'), now: () => clock.t, rateLimit: false }
+  );
+  const issuerServer = issuer.app.listen(0, '127.0.0.1');
+  await new Promise((r) => issuerServer.once('listening', r));
+  t.after(() => issuerServer.close());
+  const issuerBase = 'http://127.0.0.1:' + issuerServer.address().port;
+  const fetchImpl = (url, init) => fetch(issuerBase + String(url).slice(ISSUER.length), init);
+  const ext = externalAuth(
+    loadExternalSettings({
+      mode: 'external',
+      issuer: ISSUER,
+      resources: [RESOURCE_A1],
+      metadata_origin: GATEWAY_ORIGIN,
+    }),
+    { cacheDir: dir, fetchImpl, now: () => clock.t }
+  );
+  await ext.refresh();
+  const calls = [];
+  const gw = gateway(
+    ext.handler,
+    dispatch ?? (async (m) => {
+      calls.push(m);
+      return { actor: m.actor, connectionId: m.connectionId ?? null, method: m.method };
+    })
+  );
+  await new Promise((r) => gw.listen(0, '127.0.0.1', r));
+  t.after(() => gw.close());
+  const gwBase = 'http://127.0.0.1:' + gw.address().port;
+  const ic = (path, opts = {}) => fetch(issuerBase + path, { redirect: 'manual', ...opts });
+  const form = (path, p, headers) => ic(path, { method: 'POST', headers, body: new URLSearchParams(p) });
+  const mcp = (token, method, params = {}) =>
+    fetch(gwBase + '/mcp', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        ...(token ? { authorization: 'Bearer ' + token } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+  async function approveFlow({ client_id, redirect_uri, scope, resource = RESOURCE_A1, nonce, password = 'fixture-pass', connection_name, connection_color, decision }) {
+    const code_verifier = 'v'.repeat(44);
+    const q = {
+      response_type: 'code',
+      client_id,
+      redirect_uri,
+      code_challenge: digest(code_verifier),
+      code_challenge_method: 'S256',
+      state: 'st-split',
+      resource,
+    };
+    if (scope) q.scope = scope;
+    if (nonce !== undefined) q.nonce = nonce;
+    const page = await ic('/authorize?' + new URLSearchParams(q));
+    if (page.status !== 200) return { page };
+    const html = await page.text();
+    const cookie = page.headers.get('set-cookie').split(';')[0];
+    const ticket = cookie.split('=')[1];
+    const bodyParams = { ticket, password };
+    if (connection_name !== undefined) bodyParams.connection_name = connection_name;
+    if (connection_color !== undefined) bodyParams.connection_color = connection_color;
+    if (decision !== undefined) bodyParams.decision = decision;
+    const approve = await form('/approve', bodyParams, { origin: ISSUER, cookie });
+    if (approve.status !== 303) return { page, html, approve };
+    const loc = new URL(approve.headers.get('location'));
+    const code = loc.searchParams.get('code');
+    if (!code) return { page, html, approve, loc };
+    const tokRes = await form('/token', {
+      grant_type: 'authorization_code',
+      code,
+      client_id,
+      redirect_uri,
+      code_verifier,
+      resource,
+    });
+    return { page, html, approve, loc, tokRes, tokens: tokRes.status === 200 ? await tokRes.json() : null };
+  }
+  return { dir, stateDir, issuer, ic, form, mcp, approveFlow, ext, calls, clock };
+}
+
+test('redirect URI policy: exact HTTPS and RFC 8252 loopback<port> accepted; wildcards, custom schemes, non-loopback HTTP, and port-hopping rejected without open redirect', async (t) => {
+  const gw = await startBuiltIn(t);
+  const sp = await startSplit(t);
+
+  const invalidUris = [
+    'http://client.example/cb',
+    'http://192.168.1.5:8080/cb',
+    'http://10.0.0.1:8080/cb',
+    'http://localhost/cb',
+    'http://127.0.0.1/cb',
+    'http://[::1]/cb',
+    'cursor://oauth/callback',
+    'vscode://paseo/cb',
+    'myapp:/cb',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'data:text/html,hi',
+    'https://*.example.com/cb',
+    'https://example.com/cb/*',
+    'https://user:pass@example.com/cb',
+    'https://example.com/cb#frag',
+    'https://example.com/a/../cb',
+    'https://chatgpt.com./connector_platform_oauth_redirect',
+    'https://example.com/cb\\evil',
+    'https://0.0.0.0/cb',
+    'https://example.com/' + 'a'.repeat(2100),
+  ];
+
+  for (const bad of invalidUris) {
+    const r1 = await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [bad] }) });
+    assert.equal(r1.status, 400, 'built-in must reject ' + bad);
+    const r2 = await sp.ic('/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [bad] }),
+    });
+    assert.equal(r2.status, 400, 'issuer must reject ' + bad);
+  }
+
+  // Mixing a recognized provider callback with an arbitrary URI is rejected.
+  const mixedPayload = JSON.stringify({ redirect_uris: [CHATGPT, 'https://attacker.example/cb'] });
+  assert.equal((await gw.call('/register', { method: 'POST', body: mixedPayload })).status, 400);
+  assert.equal(
+    (await sp.ic('/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: mixedPayload })).status,
+    400
+  );
+
+  // Confidential auth method and unsupported grant/response types are rejected.
+  for (const badMeta of [
+    { redirect_uris: ['https://app.example/cb'], token_endpoint_auth_method: 'client_secret_post' },
+    { redirect_uris: ['https://app.example/cb'], grant_types: ['client_credentials'] },
+    { redirect_uris: ['https://app.example/cb'], response_types: ['token'] },
+    { redirect_uris: Array.from({ length: 9 }, (_, i) => `https://app.example/cb/${i}`) },
+  ]) {
+    assert.equal((await gw.call('/register', { method: 'POST', body: JSON.stringify(badMeta) })).status, 400);
+    assert.equal(
+      (await sp.ic('/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(badMeta) })).status,
+      400
+    );
+  }
+
+  // Valid loopback with explicit port registers, and exact port match is enforced (NO port-hopping, NO 302 open redirect!).
+  for (const loopback of ['http://127.0.0.1:54321/callback', 'http://[::1]:54321/callback', 'http://localhost:6274/oauth/cb']) {
+    const regGw = await (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [loopback] }) })).json();
+    const regSp = await (
+      await sp.ic('/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: [loopback] }),
+      })
+    ).json();
+    assert.ok(regGw.client_id && regSp.client_id);
+
+    const wrongPort = loopback.replace(/:\d+/, ':59999');
+    const authGw = await gw.approveFlow({ client_id: regGw.client_id, redirect_uri: wrongPort });
+    assert.equal(authGw.page.status, 400, 'built-in must reject loopback port mismatch directly');
+    assert.equal(authGw.page.headers.get('location'), null);
+
+    // Duplicate redirect_uri query parameter (HTTP Parameter Pollution) is rejected directly.
+    const hppParams = new URLSearchParams({
+      response_type: 'code',
+      client_id: regGw.client_id,
+      redirect_uri: loopback,
+      code_challenge: digest('v'.repeat(44)),
+      code_challenge_method: 'S256',
+      state: 'st-hpp',
+    });
+    hppParams.append('redirect_uri', 'https://evil.example/cb');
+    const hppGw = await gw.call('/authorize?' + hppParams);
+    assert.equal(hppGw.status, 400);
+    assert.equal(hppGw.headers.get('location'), null);
+    const hppSpParams = new URLSearchParams(hppParams);
+    hppSpParams.set('client_id', regSp.client_id);
+    hppSpParams.set('resource', RESOURCE_A1);
+    const hppSp = await sp.ic('/authorize?' + hppSpParams);
+    assert.equal(hppSp.status, 400);
+    assert.equal(hppSp.headers.get('location'), null);
+
+    const authSp = await sp.approveFlow({ client_id: regSp.client_id, redirect_uri: wrongPort });
+    assert.equal(authSp.page.status, 400, 'split issuer must reject loopback port mismatch directly (no 302 redirect)');
+    assert.equal(authSp.page.headers.get('location'), null);
+
+    // Exact registered loopback URI succeeds after explicit owner consent.
+    const okGw = await gw.approveFlow({ client_id: regGw.client_id, redirect_uri: loopback });
+    assert.equal(okGw.tokRes.status, 200);
+    const okSp = await sp.approveFlow({ client_id: regSp.client_id, redirect_uri: loopback });
+    assert.equal(okSp.tokRes.status, 200);
+  }
+});
+
+test('no metadata URL SSRF, no remote logo rendering, and XSS-safe consent page', async (t) => {
+  const trapHits = [];
+  const trap = http.createServer((req, res) => {
+    trapHits.push(req.url);
+    res.writeHead(200).end('trap');
+  });
+  await new Promise((r) => trap.listen(0, '127.0.0.1', r));
+  t.after(() => trap.close());
+  const trapBase = 'http://127.0.0.1:' + trap.address().port;
+
+  const gw = await startBuiltIn(t);
+  const sp = await startSplit(t);
+
+  const maliciousMeta = {
+    redirect_uris: ['https://custom-client.example/oauth/cb?mode=mcp'],
+    client_name: 'OpenAI <script>alert(1)</script>',
+    logo_uri: trapBase + '/logo.png',
+    client_uri: trapBase + '/home',
+    jwks_uri: trapBase + '/jwks.json',
+    tos_uri: 'http://169.254.169.254/latest/meta-data/',
+    policy_uri: trapBase + '/policy',
+  };
+
+  for (const [label, regFn, flowFn] of [
+    [
+      'built-in',
+      () => gw.call('/register', { method: 'POST', body: JSON.stringify(maliciousMeta) }),
+      (client_id) => gw.approveFlow({ client_id, redirect_uri: maliciousMeta.redirect_uris[0] }),
+    ],
+    [
+      'split-issuer',
+      () => sp.ic('/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(maliciousMeta) }),
+      (client_id) => sp.approveFlow({ client_id, redirect_uri: maliciousMeta.redirect_uris[0] }),
+    ],
+  ]) {
+    const regRes = await regFn();
+    assert.equal(regRes.status, 201, label);
+    const reg = await regRes.json();
+    for (const stripped of ['logo_uri', 'client_uri', 'jwks_uri', 'tos_uri', 'policy_uri', 'client_secret']) {
+      assert.equal(Object.hasOwn(reg, stripped), false, `${label} must not store or echo ${stripped}`);
+    }
+    const flow = await flowFn(reg.client_id);
+    assert.equal(flow.page.status, 200);
+    assert.match(flow.page.headers.get('content-security-policy'), /^default-src 'none'; form-action 'self' https:\/\/custom-client\.example;/);
+    assert.ok(!flow.html.includes('<script>'), `${label} must escape client_name`);
+    assert.ok(!flow.html.includes('<img'), `${label} must not render remote logos`);
+    assert.ok(!flow.html.includes(trapBase), `${label} must not embed remote metadata URLs`);
+    assert.match(flow.html, /External MCP client \(unverified\)/);
+    assert.match(flow.html, /Client-claimed name \(unverified\)/);
+    assert.match(flow.html, /https:\/\/custom-client\.example\/oauth\/cb\?mode=mcp/);
+    assert.match(flow.html, /webhook event callbacks are not enabled/i);
+    // Query parameter on registered redirect_uri is preserved on redirect.
+    assert.equal(flow.loc.searchParams.get('mode'), 'mcp');
+    assert.ok(flow.loc.searchParams.get('code'));
+  }
+
+  assert.deepEqual(trapHits, [], 'server must never fetch any DCR metadata URL');
+  assert.equal(
+    (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://ok.example/cb'], logo_uri: 'javascript:alert(1)' }) })).status,
+    400
+  );
+});
+
+test('spoofed name, spoofed callback, or owner label "A1 · OpenAI" NEVER grants OpenAI event routes or dots-only tools', async (t) => {
+  const gw = await startBuiltIn(t);
+  const sp = await startSplit(t);
+
+  for (const spoofedUri of [
+    'https://chatgpt.com.evil.example/connector_platform_oauth_redirect',
+    CHATGPT + '.evil',
+    'http://127.0.0.1:44444/connector_platform_oauth_redirect',
+  ]) {
+    const regGw = await (
+      await gw.call('/register', {
+        method: 'POST',
+        body: JSON.stringify({ redirect_uris: [spoofedUri], client_name: 'OpenAI' }),
+      })
+    ).json();
+    const flowGw = await gw.approveFlow({
+      client_id: regGw.client_id,
+      redirect_uri: spoofedUri,
+      connection_name: 'A1 · OpenAI',
+      connection_color: 'emerald',
+    });
+    assert.equal(flowGw.tokRes.status, 200);
+
+    const regSp = await (
+      await sp.ic('/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: [spoofedUri], client_name: 'dots' }),
+      })
+    ).json();
+    const flowSp = await sp.approveFlow({
+      client_id: regSp.client_id,
+      redirect_uri: spoofedUri,
+      connection_name: 'A1 · OpenAI',
+      connection_color: 'emerald',
+    });
+    assert.equal(flowSp.tokRes.status, 200);
+    const jwtClaims = JSON.parse(Buffer.from(flowSp.tokens.access_token.split('.')[1], 'base64url'));
+    assert.equal(jwtClaims.actor, 'client');
+    assert.ok(isConnectionId(jwtClaims.connection_id));
+
+    for (const [label, mcp, token] of [
+      ['built-in', gw.mcp, flowGw.tokens.access_token],
+      ['split', sp.mcp, flowSp.tokens.access_token],
+    ]) {
+      const tools = (await (await mcp(token, 'tools/list')).json()).result.tools;
+      const names = tools.map((x) => x.name);
+      assert.ok(names.includes('list_projects'), `${label}: allowed MCP read tool available`);
+      assert.ok(names.includes('create_task'), `${label}: allowed MCP write tool available`);
+      assert.ok(!names.includes('watch_thread'), `${label}: watch_thread blocked`);
+      assert.ok(!names.includes('unwatch_thread'), `${label}: unwatch_thread blocked`);
+      assert.equal(tools.find((x) => x.name === 'create_task').inputSchema.properties.thread_watch, undefined);
+
+      const events = (await (await mcp(token, 'events/list')).json()).result.events;
+      assert.deepEqual(events, [], `${label}: generic client sees zero events`);
+
+      const sub = await (
+        await mcp(token, 'events/subscribe', {
+          name: 'paseo.turn_finished.alpha',
+          delivery: { url: 'https://connectors.api.openai.com/hook', secret: 'whsec_test' },
+        })
+      ).json();
+      assert.ok(sub.error, `${label}: events/subscribe must be rejected`);
+
+      const watchCall = await (
+        await mcp(token, 'tools/call', {
+          name: 'watch_thread',
+          arguments: { target: 'alpha', agent_id: 'agent-aaaa-000000001', filter: 'every_turn' },
+        })
+      ).json();
+      assert.ok(watchCall.error || watchCall.result?.isError, `${label}: direct watch_thread call rejected`);
+
+      const readRes = await (
+        await mcp(token, 'tools/call', { name: 'get_usage_pools', arguments: { target: 'alpha' } })
+      ).json();
+      assert.equal(readRes.result.structuredContent.actor, 'client');
+      assert.ok(isConnectionId(readRes.result.structuredContent.connectionId));
+    }
+  }
+});
+
+test('one registration vs multiple authorizations: distinct durable connection_ids, scope preservation, explicit deny, and isolated revocation', async (t) => {
+  const gw = await startBuiltIn(t);
+  const sp = await startSplit(t);
+  const uri = 'https://multi-auth.example/oauth/cb';
+
+  // Built-in gateway: one registration, two approved connections + one denied attempt
+  const gwClient = await (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [uri], client_name: 'My IDE' }) })).json();
+  const deniedGw = await gw.approveFlow({ client_id: gwClient.client_id, redirect_uri: uri, decision: 'deny' });
+  assert.equal(deniedGw.approve.status, 303);
+  assert.equal(deniedGw.loc.searchParams.get('error'), 'access_denied');
+  assert.equal(deniedGw.loc.searchParams.get('code'), null);
+
+  const gwAuth1 = await gw.approveFlow({ client_id: gwClient.client_id, redirect_uri: uri, scope: 'a1:read a1:write', connection_name: 'Work IDE', connection_color: 'sky' });
+  const gwAuth2 = await gw.approveFlow({ client_id: gwClient.client_id, redirect_uri: uri, scope: 'a1:read', connection_name: 'Read IDE', connection_color: 'teal' });
+  const gwId1 = (await (await gw.mcp(gwAuth1.tokens.access_token, 'tools/call', { name: 'get_usage_pools', arguments: { target: 'alpha' } })).json()).result.structuredContent.connectionId;
+  const gwId2 = (await (await gw.mcp(gwAuth2.tokens.access_token, 'tools/call', { name: 'get_usage_pools', arguments: { target: 'alpha' } })).json()).result.structuredContent.connectionId;
+  assert.ok(isConnectionId(gwId1) && isConnectionId(gwId2) && gwId1 !== gwId2);
+
+  // Scope enforcement on built-in gateway: Auth 2 (a1:read) cannot see write tools or escalate on refresh.
+  const gw2Tools = (await (await gw.mcp(gwAuth2.tokens.access_token, 'tools/list')).json()).result.tools.map((x) => x.name);
+  assert.ok(gw2Tools.includes('list_projects') && !gw2Tools.includes('create_task'));
+  assert.equal(
+    (await gw.form('/token', { grant_type: 'refresh_token', client_id: gwClient.client_id, refresh_token: gwAuth2.tokens.refresh_token, scope: 'a1:write' })).status,
+    400
+  );
+  // Refresh preserves connectionId.
+  const gwRef1 = await (await gw.form('/token', { grant_type: 'refresh_token', client_id: gwClient.client_id, refresh_token: gwAuth1.tokens.refresh_token })).json();
+  const gwId1After = (await (await gw.mcp(gwRef1.access_token, 'tools/call', { name: 'get_usage_pools', arguments: { target: 'alpha' } })).json()).result.structuredContent.connectionId;
+  assert.equal(gwId1After, gwId1);
+
+  // Cross-client revocation attempt cannot revoke another client's token.
+  const otherClient = await (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://other-ide.example/cb'] }) })).json();
+  assert.equal((await gw.form('/revoke', { client_id: otherClient.client_id, token: gwRef1.refresh_token })).status, 200);
+  assert.equal((await gw.mcp(gwRef1.access_token, 'tools/list')).status, 200);
+
+  // Revoking Auth 1 invalidates Auth 1's access + refresh tokens while Auth 2 remains intact.
+  assert.equal((await gw.form('/revoke', { client_id: gwClient.client_id, token: gwRef1.refresh_token })).status, 200);
+  assert.equal((await gw.mcp(gwRef1.access_token, 'tools/list')).status, 401);
+  assert.equal((await gw.form('/token', { grant_type: 'refresh_token', client_id: gwClient.client_id, refresh_token: gwRef1.refresh_token })).status, 400);
+  assert.equal((await gw.mcp(gwAuth2.tokens.access_token, 'tools/list')).status, 200);
+  assert.equal((await gw.form('/token', { grant_type: 'refresh_token', client_id: gwClient.client_id, refresh_token: gwAuth2.tokens.refresh_token })).status, 200);
+
+  // Split issuer: same registration, two approved connections + deny + isolated revocation
+  const spClient = await (
+    await sp.ic('/register', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ redirect_uris: [uri], client_name: 'My IDE' }) })
+  ).json();
+  const deniedSp = await sp.approveFlow({ client_id: spClient.client_id, redirect_uri: uri, decision: 'deny' });
+  assert.equal(deniedSp.approve.status, 303);
+  assert.equal(deniedSp.loc.searchParams.get('error'), 'access_denied');
+
+  const spAuth1 = await sp.approveFlow({ client_id: spClient.client_id, redirect_uri: uri, scope: 'a1:read a1:write', connection_name: 'Split One', connection_color: 'indigo' });
+  const spAuth2 = await sp.approveFlow({ client_id: spClient.client_id, redirect_uri: uri, scope: 'a1:read', connection_name: 'Split Two', connection_color: 'pink' });
+  const c1 = JSON.parse(Buffer.from(spAuth1.tokens.access_token.split('.')[1], 'base64url'));
+  const c2 = JSON.parse(Buffer.from(spAuth2.tokens.access_token.split('.')[1], 'base64url'));
+  assert.ok(isConnectionId(c1.connection_id) && isConnectionId(c2.connection_id) && c1.connection_id !== c2.connection_id);
+  assert.equal(c1.connection_name, 'Split One');
+  assert.equal(c1.connection_color, 'indigo');
+  assert.equal(c2.connection_name, 'Split Two');
+  assert.equal(c2.connection_color, 'pink');
+
+  // Refresh preserves connection_id and owner display metadata.
+  const spRef1 = await (await sp.form('/token', { grant_type: 'refresh_token', client_id: spClient.client_id, refresh_token: spAuth1.tokens.refresh_token })).json();
+  const c1After = JSON.parse(Buffer.from(spRef1.access_token.split('.')[1], 'base64url'));
+  assert.equal(c1After.connection_id, c1.connection_id);
+  assert.equal(c1After.connection_name, 'Split One');
+  assert.equal(c1After.connection_color, 'indigo');
+
+  // Revoking Auth 1's refresh token clears Auth 1 (including grace-window predecessor) without affecting Auth 2.
+  assert.equal((await sp.form('/revoke', { client_id: spClient.client_id, token: spRef1.refresh_token })).status, 200);
+  assert.equal((await sp.form('/token', { grant_type: 'refresh_token', client_id: spClient.client_id, refresh_token: spRef1.refresh_token })).status, 400);
+  assert.equal((await sp.form('/token', { grant_type: 'refresh_token', client_id: spClient.client_id, refresh_token: spAuth1.tokens.refresh_token })).status, 400);
+  assert.equal((await sp.form('/token', { grant_type: 'refresh_token', client_id: spClient.client_id, refresh_token: spAuth2.tokens.refresh_token })).status, 200);
+});
+
+test('per-connection isolation end-to-end: separate delivery ledgers, idempotency, and workspace label defaults without altering legacy actor labels', async (t) => {
+  const dir = temp(t);
+  const fake = await new FakeDaemon().start();
+  fake.serverId = 'srv-alpha';
+  fake.handleCreates = true;
+  fake.features.connectedHosts = true;
+  fake.features.creationLifecycle = true;
+  fake.features.entityMetadata = true;
+  fake.features.workspaceLabels = true;
+  fake.projects = [{ projectId: PROJECT, projectDisplayName: 'Project', projectRootPath: '/repo/alpha', projectKind: 'git' }];
+  fake.availableProviders = [{ provider: 'claude', available: true }];
+  fake.providerModels = { claude: [{ provider: 'claude', id: 'claude-opus-4', label: 'Opus 4' }] };
+  const daemon = new Daemon(loadConfig({ PASEO_BRIDGE_DAEMON_URL: fake.url, PASEO_BRIDGE_CONNECT_TIMEOUT_MS: '3000' }));
+  t.after(async () => {
+    await daemon.close();
+    await fake.stop();
+  });
+
+  // Pre-seed legacy claude actor default so we can verify safe read-only migration.
+  const legacyClaude = new LabelDefaults(join(dir, 'claude', 'workspace-label-default.json'), DEFAULT_LABELS.claude);
+  legacyClaude.set({ name: 'Legacy Claude', color: 'amber', request_id: 'legacy_seed_1', expected_revision: legacyClaude.get().revision });
+
+  const services = new Map();
+  const getService = (actor, connectionId) => {
+    const key = actor === 'client' ? `client:${connectionId}` : actor;
+    if (!services.has(key)) {
+      const svc = targetService({ name: 'alpha', server: 'srv-alpha', dir, actor, connectionId }, daemon);
+      t.after(() => svc.close());
+      services.set(key, svc);
+    }
+    return services.get(key);
+  };
+  const dispatch = gatewayDispatch({
+    stateDir: dir,
+    local: (m) => getService(m.actor, m.connectionId).run(m.method, m.args, m.labelContext),
+  });
+
+  const connA = { actor: 'client', connectionId: 'conn_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', connectionName: 'Cursor Work', connectionColor: 'sky' };
+  const connB = { actor: 'client', connectionId: 'conn_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', connectionName: 'Cursor Home', connectionColor: 'violet' };
+  const claudeNew = { actor: 'claude', connectionId: 'conn_cccccccccccccccccccccccccccccccc' };
+
+  const callAs = (caller, name, args) =>
+    surface(caller, dispatch).tools.find((x) => x.name === name).handler(args).then((r) => r.structuredContent);
+
+  // Two generic connections share the same request_id without colliding and get their own labels.
+  const createA = await callAs(connA, 'create_task', { target: 'alpha', project_id: PROJECT, model: 'claude/claude-opus-4', request_id: 'same_req_001', text: 'task A' });
+  const createB = await callAs(connB, 'create_task', { target: 'alpha', project_id: PROJECT, model: 'claude/claude-opus-4', request_id: 'same_req_001', text: 'task B' });
+  assert.notEqual(createA.agent_id, createB.agent_id);
+  assert.deepEqual(createA.workspace_label, { state: 'applied', name: 'Cursor Work', color: 'sky' });
+  assert.deepEqual(createB.workspace_label, { state: 'applied', name: 'Cursor Home', color: 'violet' });
+
+  // Delivery lookups are isolated per connection.
+  assert.equal((await callAs(connA, 'get_delivery', { target: 'alpha', request_id: 'same_req_001' })).agent_id, createA.agent_id);
+  assert.equal((await callAs(connB, 'get_delivery', { target: 'alpha', request_id: 'same_req_001' })).agent_id, createB.agent_id);
+
+  // Updating connA's default label does not affect connB or legacy actor defaults.
+  const defA = await callAs(connA, 'get_workspace_label_default', {});
+  assert.equal(defA.scope, 'connection_gateway');
+  assert.equal(defA.connection_id, connA.connectionId);
+  await callAs(connA, 'set_workspace_label_default', { name: 'Renamed A', color: 'teal', request_id: 'set_a_0001', expected_revision: defA.revision });
+  assert.equal((await callAs(connB, 'get_workspace_label_default', {})).value.name, 'Cursor Home');
+
+  // New Claude authorization without custom name inherits legacy actor default read-only; updating it does NOT silently mutate legacy file.
+  const claudeDef = await callAs(claudeNew, 'get_workspace_label_default', {});
+  assert.deepEqual(claudeDef.value, { name: 'Legacy Claude', color: 'amber' });
+  assert.equal(claudeDef.scope, 'connection_gateway');
+  await callAs(claudeNew, 'set_workspace_label_default', { name: 'Claude Conn Only', color: 'pink', request_id: 'set_c_0001', expected_revision: claudeDef.revision });
+  assert.deepEqual(legacyClaude.get().value, { name: 'Legacy Claude', color: 'amber' });
+
+  // Corrupt legacy actor default fails closed for a new Claude connection that relies on legacy fallback.
+  writeFileSync(join(dir, 'claude', 'workspace-label-default.json'), '{');
+  const claudeFallback = { actor: 'claude', connectionId: 'conn_dddddddddddddddddddddddddddddddd' };
+  assert.equal((await callAs(claudeFallback, 'get_workspace_label_default', {})).error.code, 'state_unavailable');
+});
+
+test('legacy compatibility & fail-closed migration: pre-upgrade tokens, clients, refresh, and corrupt stores', async (t) => {
+  // 1. Built-in gateway: legacy v0.6.0 tokens.json with no connection_id or scopes still works & refreshes cleanly.
+  const dir = temp(t);
+  const tokensFile = join(dir, 'tokens.json');
+  const legacyAccess = 'A'.repeat(43);
+  const legacyRefresh = 'R'.repeat(43);
+  const legacyClientId = digest(CHATGPT);
+  const clock = { t: Date.parse('2026-12-26T10:00:00Z') };
+  writeFileSync(
+    tokensFile,
+    JSON.stringify({
+      [digest(legacyAccess)]: { actor: 'dots', client_id: legacyClientId, kind: 'access', until: clock.t + 3600_000 },
+      [digest(legacyRefresh)]: { actor: 'dots', client_id: legacyClientId, kind: 'refresh', until: clock.t + 86_400_000 },
+    }),
+    { mode: 0o600 }
+  );
+  const gw = await startBuiltIn(t, { clock, tokensFile });
+  const listRes = await (await gw.mcp(legacyAccess, 'tools/list')).json();
+  assert.ok(listRes.result.tools.some((x) => x.name === 'watch_thread'));
+  const callRes = await (await gw.mcp(legacyAccess, 'tools/call', { name: 'get_usage_pools', arguments: { target: 'alpha' } })).json();
+  assert.equal(callRes.result.structuredContent.actor, 'dots');
+  assert.equal(callRes.result.structuredContent.connectionId, null);
+
+  // Legacy refresh works without connection_id.
+  const refRes = await gw.form('/token', { grant_type: 'refresh_token', client_id: legacyClientId, refresh_token: legacyRefresh });
+  assert.equal(refRes.status, 200);
+  // Pre-registered legacy ChatGPT connector can still /authorize without re-registering.
+  const legacyAuth = await gw.approveFlow({ client_id: legacyClientId, redirect_uri: CHATGPT });
+  assert.equal(legacyAuth.tokRes.status, 200);
+
+  // Corrupt tokens.json fails closed.
+  const corruptTokens = join(dir, 'corrupt.json');
+  writeFileSync(corruptTokens, '[]');
+  assert.throws(() => oauth(GATEWAY_ORIGIN, digest('fixture-pass'), corruptTokens));
+
+  // 2. Split issuer: legacy clients.json (no expires_at) & legacy refresh.json (no connection_id) continue working.
+  const spDir = join(dir, 'legacy-issuer');
+  mkdirSync(spDir, { recursive: true, mode: 0o700 });
+  const legacyClaudeId = digest(CLAUDE);
+  const legacySpRefresh = 'S'.repeat(43);
+  writeFileSync(
+    join(spDir, 'clients.json'),
+    JSON.stringify({
+      [legacyClaudeId]: {
+        redirect_uris: [CLAUDE],
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        client_id: legacyClaudeId,
+      },
+    }),
+    { mode: 0o600 }
+  );
+  writeFileSync(
+    join(spDir, 'refresh.json'),
+    JSON.stringify({
+      [digest(legacySpRefresh)]: {
+        actor: 'claude',
+        client_id: legacyClaudeId,
+        resource: RESOURCE_A1,
+        scopes: ['a1:read', 'a1:write'],
+        until: clock.t + 86_400_000,
+      },
+    }),
+    { mode: 0o600 }
+  );
+  const sp = await startSplit(t, { clock, issuerDir: spDir });
+  const spRef = await sp.form('/token', { grant_type: 'refresh_token', client_id: legacyClaudeId, refresh_token: legacySpRefresh });
+  assert.equal(spRef.status, 200);
+  const spRefTokens = await spRef.json();
+  const spClaims = JSON.parse(Buffer.from(spRefTokens.access_token.split('.')[1], 'base64url'));
+  assert.equal(spClaims.actor, 'claude');
+  assert.equal(spClaims.connection_id, undefined);
+  assert.equal((await sp.mcp(spRefTokens.access_token, 'tools/list')).status, 200);
+
+  // External auth rejects forged generic client JWTs missing or with malformed connection_id, or invalid label claims.
+  const { privateKey } = await generateKeyPair('ES256');
+  const validNow = Math.floor(clock.t / 1000);
+  for (const badClaims of [
+    { scope: 'a1:read', client_id: 'cli_x', actor: 'client' },
+    { scope: 'a1:read', client_id: 'cli_x', actor: 'client', connection_id: '../dots' },
+    { scope: 'a1:read', client_id: 'cli_x', actor: 'client', connection_id: 'conn_11111111111111111111111111111111', connection_color: 'neon' },
+  ]) {
+    const forged = await new SignJWT(badClaims)
+      .setProtectedHeader({ alg: 'ES256', typ: 'at+jwt', kid: sp.issuer.jwk.kid })
+      .setIssuer(ISSUER)
+      .setSubject('owner')
+      .setAudience(RESOURCE_A1)
+      .setJti('j1')
+      .setIssuedAt(validNow)
+      .setExpirationTime(validNow + 600)
+      .sign(privateKey);
+    assert.equal((await sp.mcp(forged, 'tools/list')).status, 401);
+  }
+
+  // Corrupt issuer clients.json fails closed.
+  const corruptIssuerDir = join(dir, 'corrupt-issuer');
+  mkdirSync(corruptIssuerDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(corruptIssuerDir, 'clients.json'), '{');
+  await assert.rejects(
+    createIssuer({ issuer: ISSUER, resources: [{ uri: RESOURCE_A1, scopes: ['a1:read'] }] }, { dir: corruptIssuerDir, ownerHash: digest('fixture-pass') })
+  );
+});
+
+test('mTLS worker compatibility: upgraded worker isolates generic client connections; old worker fails closed for generic clients while preserving legacy actors', async (t) => {
+  const dir = temp(t);
+  configureTargets({ alpha: 6767 }, ['beta']);
+  t.after(() => configureTargets({ alpha: 6767 }));
+
+  const received = [];
+  const upgradedLocal = async (msg) => {
+    received.push(msg);
+    return { ok: true, actor: msg.actor, connectionId: msg.connectionId ?? null, label: msg.labelContext ?? null };
+  };
+  const upgradedWorker = (msg) => handleWorkerCall(msg, 'beta', upgradedLocal);
+
+  const dispatchUpgraded = gatewayDispatch({ stateDir: dir, local: upgradedLocal, worker: upgradedWorker, workerTarget: 'beta' });
+  const connId = 'conn_1234567890abcdef1234567890abcdef';
+  const res = await dispatchUpgraded({ actor: 'client', connectionId: connId, connectionName: 'Remote IDE', connectionColor: 'blue', target: 'beta', method: 'list_projects', args: {} });
+  assert.equal(res.actor, 'client');
+  assert.equal(res.connectionId, connId);
+
+  // Worker rejects mismatched connectionId in labelContext or dots-only methods for generic client.
+  await assert.rejects(
+    handleWorkerCall(
+      {
+        actor: 'client',
+        connectionId: connId,
+        target: 'beta',
+        method: 'create_task',
+        args: { project_id: PROJECT, model: 'claude/test', request_id: 'wk_req_001', text: 'hi' },
+        labelContext: { version: 1, actor: 'client', connectionId: 'conn_ffffffffffffffffffffffffffffffff', state: 'ready', value: { name: 'X', color: 'blue' } },
+      },
+      'beta',
+      upgradedLocal
+    )
+  );
+  await assert.rejects(
+    handleWorkerCall(
+      { actor: 'client', connectionId: connId, target: 'beta', method: 'watch_thread', args: { agent_id: 'agent-aaaa-000000001', filter: 'every_turn' } },
+      'beta',
+      upgradedLocal
+    )
+  );
+
+  // Old v0.6.0 worker rejects unknown actor 'client' with HTTP 400 -> gateway fails closed with unsupported, while claude still works.
+  const oldWorker = async (msg) => {
+    if (msg.actor !== 'dots' && msg.actor !== 'claude') {
+      throw Object.assign(new ToolError('unavailable', 'Worker unavailable'), { workerStatus: 400 });
+    }
+    assert.equal(msg.connectionId, undefined, 'legacy actor payload to old worker must not carry connectionId');
+    return { projects: [], providers: [] };
+  };
+  const dispatchOld = gatewayDispatch({ stateDir: dir, local: upgradedLocal, worker: oldWorker, workerTarget: 'beta' });
+  await assert.rejects(
+    dispatchOld({ actor: 'client', connectionId: connId, target: 'beta', method: 'list_projects', args: {} }),
+    (e) => e instanceof ToolError && e.code === 'unsupported'
+  );
+  const legacyOk = await dispatchOld({ actor: 'claude', connectionId: connId, target: 'beta', method: 'list_projects', args: {} });
+  assert.deepEqual(legacyOk, { projects: [], providers: [] });
+});
+
+test('bounded registration, expiry, nonce validation, and credential redaction', async (t) => {
+  const clock = { t: Date.parse('2026-12-26T10:00:00Z') };
+  const gw = await startBuiltIn(t, { clock });
+
+  // Unapproved registration expires after 24h; approved registration persists past 24h.
+  const unapproved = await (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://ephemeral.example/cb'] }) })).json();
+  const approved = await (await gw.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://durable.example/cb'] }) })).json();
+  assert.equal((await gw.approveFlow({ client_id: approved.client_id, redirect_uri: 'https://durable.example/cb', nonce: 'n-ok-123' })).tokRes.status, 200);
+  // Invalid nonce with control character is rejected.
+  assert.equal((await gw.approveFlow({ client_id: approved.client_id, redirect_uri: 'https://durable.example/cb', nonce: 'bad\nnonce' })).page.status, 400);
+
+  clock.t += UNAPPROVED_CLIENT_TTL_MS + 1000;
+  assert.equal((await gw.approveFlow({ client_id: unapproved.client_id, redirect_uri: 'https://ephemeral.example/cb' })).page.status, 400);
+  assert.equal((await gw.approveFlow({ client_id: approved.client_id, redirect_uri: 'https://durable.example/cb' })).tokRes.status, 200);
+
+  // Registration cap: MAX_CLIENTS enforced, expired registrations pruned cleanly.
+  const gwCap = await startBuiltIn(t, { clock: { t: Date.parse('2026-12-26T10:00:00Z') } });
+  for (let i = 0; i < MAX_CLIENTS; i++) {
+    const r = await gwCap.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [`https://c${i}.example/cb`] }) });
+    assert.equal(r.status, 201);
+  }
+  const full = await gwCap.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://overflow.example/cb'] }) });
+  assert.equal(full.status, 503);
+  gwCap.clock.t += UNAPPROVED_CLIENT_TTL_MS + 1000;
+  const afterPrune = await gwCap.call('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://fresh.example/cb'] }) });
+  assert.equal(afterPrune.status, 201);
+
+  // Credential redaction covers OAuth tokens, refresh_token, code_verifier, and client_secret.
+  const scrubbed = redact(
+    'refresh_token=secretRefreshVal123&access_token=secretAccessVal123&code_verifier=verifierSecretVal1234567890&client_secret=superSecret123'
+  );
+  assert.ok(!scrubbed.includes('secretRefreshVal123'));
+  assert.ok(!scrubbed.includes('secretAccessVal123'));
+  assert.ok(!scrubbed.includes('verifierSecretVal1234567890'));
+  assert.ok(!scrubbed.includes('superSecret123'));
+  assert.match(scrubbed, /refresh_token=\[redacted\]&access_token=\[redacted\]/);
+
+  // Approved client stays valid well beyond unapproved TTL (sanity check on constant).
+  assert.ok(APPROVED_CLIENT_TTL_MS > UNAPPROVED_CLIENT_TTL_MS);
+});
