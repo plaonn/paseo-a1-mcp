@@ -19,9 +19,12 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 6
+    name: Release ${{ matrix.os }} / Node ${{ matrix.node }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
     defaults:
       run:
         shell: bash
@@ -36,10 +39,23 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
           package-manager-cache: false
       - run: npm ci --ignore-scripts
       - run: npm run verify
+      - name: Install the packed tarball like an outside user
+        run: |
+          mkdir -p tmp-pack/app
+          npm pack --pack-destination tmp-pack
+          cd tmp-pack/app
+          npm init -y > /dev/null
+          npm install --ignore-scripts ../paseo-a1-mcp-*.tgz
+          npx --no-install a1 --version
+      - name: Publish dry run must not need npm to rewrite package.json
+        run: |
+          npm publish --dry-run --ignore-scripts > publish.log 2>&1 || true  # an already published version is fine here
+          cat publish.log
+          ! grep -q 'auto-corrected' publish.log
 
   # Separate job: only this one can request the npm credential, and it installs no dependencies.
   publish:
