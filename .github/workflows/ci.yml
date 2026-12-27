@@ -20,7 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Daily PR gate; the release workflow validates all operating systems.
+        os: [ubuntu-latest]
         node: [22, 24]
     defaults:
       run:
