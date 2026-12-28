@@ -363,6 +363,7 @@ export function consentCspHeader(redirectUri) {
 export function renderConsentPage({
   headingPrefix,
   actor,
+  verifiedLabel,
   claimedName,
   redirectUri,
   resourceName,
@@ -377,7 +378,9 @@ export function renderConsentPage({
       ? 'OpenAI'
       : actor === 'claude'
         ? 'Claude'
-        : 'External MCP client (unverified)';
+        : verifiedLabel
+          ? `${verifiedLabel} (pre-configured)`
+          : 'External MCP client (unverified)';
   const defaultLabel = DEFAULT_LABELS[actor] ?? DEFAULT_CLIENT_LABEL;
   const hasRead = scopes.includes('paseo') || scopes.includes('a1:read');
   const hasWrite = scopes.includes('paseo') || scopes.includes('a1:write');
