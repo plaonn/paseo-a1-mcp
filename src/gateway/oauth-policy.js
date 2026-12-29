@@ -441,12 +441,12 @@ export function renderConsentPage({
   let resourceHtml;
   if (resourceName) {
     const scopeNotes = [];
-    if (scopes.includes('a1:read') && !scopes.includes('a1:write')) {
+    if (a1Features && scopes.includes('a1:read') && !scopes.includes('a1:write')) {
       scopeNotes.push(
         'Read-only A1 access: read projects, workspaces, conversations, terminal output, and usage. Write actions, agent control, and terminal execution are not granted.'
       );
     }
-    if (scopes.includes('a1:write')) {
+    if (a1Features && scopes.includes('a1:write')) {
       scopeNotes.push(
         'Warning: a1:write grants write and execution control on this resource, including starting and controlling agents, answering permission requests, creating terminals and sending terminal keystrokes, and starting/stopping workspace scripts.'
       );

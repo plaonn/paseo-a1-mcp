@@ -356,7 +356,8 @@ test('consent title and A1-only features follow the validated resource name, nev
   const other = await page({ name: 'Royale Deck', scopes: ['a1:write', 'royale:read'] });
   assert.match(other, /<h1>Royale Deck · External MCP client \(unverified\)<\/h1>/);
   assert.match(other, /<title>Connect to Royale Deck<\/title>/);
-  assert.doesNotMatch(other, /Paseo A1|connection_name|connection_color|webhook/i);
+  assert.doesNotMatch(other, /Paseo A1|connection_name|connection_color|webhook|terminal|execution|Warning: a1:write/i);
+  assert.match(other, /<code>a1:write royale:read<\/code>/);
   // A custom-named A1-like resource is titled by its name, without A1-only presentation.
   const custom = await page({ name: 'Acme A1 Gateway', scopes: ['a1:read', 'a1:write'] });
   assert.match(custom, /<h1>Acme A1 Gateway · /);
@@ -366,6 +367,7 @@ test('consent title and A1-only features follow the validated resource name, nev
   const a1 = await page({ name: 'Paseo A1', scopes: ['a1:read', 'a1:write'] });
   assert.match(a1, /<h1>Paseo A1 · /);
   assert.match(a1, /name="connection_name"/);
+  assert.match(a1, /Warning: a1:write grants write and execution control/);
   // Unnamed resources fall back to their host name.
   const unnamed = await page({ scopes: ['a1:read'] });
   assert.match(unnamed, /<h1>two\.example\.com · /);
