@@ -75,6 +75,8 @@ const safeEqual = (a, b) => {
   return x.length === y.length && timingSafeEqual(x, y);
 };
 
+const LEGACY_A1_RESOURCE_NAME = 'Paseo A1';
+
 export function loadIssuerSettings(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('Invalid issuer.json');
   if (typeof raw.issuer !== 'string' || !/^https:\/\/[a-z0-9.-]+$/.test(raw.issuer))
@@ -669,10 +671,17 @@ export async function createIssuer(
 
   function consent(res, ticket, info) {
     const resource = resourceFor(info.resource);
+    // Title and heading always come from the operator-validated resource name. A1-only
+    // presentation (label fields, OpenAI event notes) is never inferred from scopes: it is
+    // limited to the legacy A1 identity, i.e. the exact operator-set name 'Paseo A1'.
+    // (A1 resources with another or no name get the generic, resource-titled page; the
+    // label POST fields are still accepted and issued unchanged.)
+    const a1Resource = resource.name === LEGACY_A1_RESOURCE_NAME;
     res.setHeader('Referrer-Policy', 'strict-origin');
     res.setHeader('Content-Security-Policy', consentCspHeader(info.redirect_uri));
     res.status(200).type('html').send(renderConsentPage({
-      headingPrefix: 'Paseo A1',
+      headingPrefix: resource.name,
+      a1Features: a1Resource,
       actor: info.actor,
       verifiedLabel: info.verified_label,
       claimedName: info.claimed_name,

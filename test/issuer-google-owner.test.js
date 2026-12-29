@@ -21,12 +21,12 @@ const email = 'owner@example.com';
 const password = 'fixture';
 const verifier = 'v'.repeat(43);
 
-function config(check_url) {
+function config(check_url, second = { uri: secondary, scopes: ['other:use'], owner_auth: 'google' }) {
   return {
     issuer: origin,
     resources: [
       { uri: primary, scopes: ['a1:read', 'a1:write'] },
-      { uri: secondary, scopes: ['other:use'], owner_auth: 'google' },
+      second,
     ],
     google_owner: { email, cookie_name: '__Host-example', check_url },
   };
@@ -48,7 +48,7 @@ function endpoints(base) {
   return { request, form, refresh };
 }
 
-async function fixture(t, cli = false) {
+async function fixture(t, cli = false, second) {
   const seen = [];
   const proxy = createServer((req, res) => {
     seen.push(req.headers);
@@ -61,7 +61,7 @@ async function fixture(t, cli = false) {
     else res.writeHead(302, { location: '/unexpected' });
     res.end();
   });
-  const settings = config((await listen(t, proxy)) + '/oauth2/auth');
+  const settings = config((await listen(t, proxy)) + '/oauth2/auth', second);
   const dir = mkTempDir(t, 'issuer-mixed-');
   const clock = { now: Date.now() };
   let base;
@@ -158,8 +158,9 @@ test('a1 issuer CLI: exact DCR callback, Google consent, PKCE, labels, JWKS and 
   assert.ok(html.includes(callback) && html.includes(secondary) && html.includes('other:use'));
   assert.match(html, /External MCP client \(unverified\)/);
   assert.match(html, /Unverified &lt;client&gt;/);
-  assert.match(html, /name="connection_name"/);
-  assert.match(html, /name="connection_color"/);
+  // Non-A1 resource: the A1 label UI is hidden, but a direct label POST stays accepted below.
+  assert.doesNotMatch(html, /name="connection_name"|name="connection_color"/);
+  assert.match(html, /<h1>two\.example\.com · External MCP client \(unverified\)<\/h1>/);
   assert.doesNotMatch(html, /password|owner@example\.com/i);
   assert.equal((await a.approve({ connection_color: 'invalid' })).status, 400);
   const allow = await a.approve({ connection_name: 'My client', connection_color: 'teal' });
@@ -317,4 +318,58 @@ test('legacy grants survive restart with the same key, owner, grace period and r
   const first = await (await final.rotate('first')).json();
   assert.equal(decodeJwt(first.access_token).aud, primary);
   assert.equal(first.scope, 'a1:read');
+});
+
+test('synthetic RC resource: service title, no A1 label fields, exact approval without labels', async (t) => {
+  const p = await fixture(t, false, { uri: secondary, name: 'Remote Computer', scopes: ['rc:use'], owner_auth: 'google' });
+  const a = await p.begin();
+  const page = await a.page();
+  assert.equal(page.status, 200);
+  const csp = page.headers.get('content-security-policy');
+  assert.match(csp, /style-src 'sha256-[A-Za-z0-9+/=]+'$/);
+  const html = await page.text();
+  assert.match(html, /<h1>Remote Computer · External MCP client \(unverified\)<\/h1>/);
+  assert.ok(html.includes(callback) && html.includes(secondary) && html.includes('rc:use'));
+  assert.doesNotMatch(html, /Paseo A1|a1:|connection_name|connection_color|webhook/i);
+  assert.equal((await a.approve({ decision: 'deny' })).status, 303);
+  const b = await p.begin();
+  const allow = await b.approve();
+  assert.equal(allow.status, 303);
+  const back = new URL(allow.headers.get('location'));
+  assert.equal(back.origin + back.pathname, new URL(callback).origin + '/callback');
+  assert.equal(back.searchParams.get('state'), 'state');
+  const tokens = await (await p.exchange(back.searchParams.get('code'))).json();
+  const claims = decodeJwt(tokens.access_token);
+  assert.equal(claims.scope, 'rc:use');
+  assert.equal(claims.connection_name, undefined);
+  assert.equal(claims.connection_color, undefined);
+});
+
+test('consent title and A1-only features follow the validated resource name, never a1: scopes', async (t) => {
+  const page = async (second) => {
+    const p = await fixture(t, false, { uri: secondary, owner_auth: 'google', ...second });
+    const res = await (await p.begin()).page();
+    assert.equal(res.status, 200);
+    return res.text();
+  };
+  // Another service that merely has an a1: scope configured stays specific and generic.
+  const other = await page({ name: 'Royale Deck', scopes: ['a1:write', 'royale:read'] });
+  assert.match(other, /<h1>Royale Deck · External MCP client \(unverified\)<\/h1>/);
+  assert.match(other, /<title>Connect to Royale Deck<\/title>/);
+  assert.doesNotMatch(other, /Paseo A1|connection_name|connection_color|webhook|terminal|execution|Warning: a1:write/i);
+  assert.match(other, /<code>a1:write royale:read<\/code>/);
+  // A custom-named A1-like resource is titled by its name, without A1-only presentation.
+  const custom = await page({ name: 'Acme A1 Gateway', scopes: ['a1:read', 'a1:write'] });
+  assert.match(custom, /<h1>Acme A1 Gateway · /);
+  assert.match(custom, /<title>Connect to Acme A1 Gateway<\/title>/);
+  assert.doesNotMatch(custom, /connection_name|webhook/i);
+  // Legacy A1 identity keeps the label UI.
+  const a1 = await page({ name: 'Paseo A1', scopes: ['a1:read', 'a1:write'] });
+  assert.match(a1, /<h1>Paseo A1 · /);
+  assert.match(a1, /name="connection_name"/);
+  assert.match(a1, /Warning: a1:write grants write and execution control/);
+  // Unnamed resources fall back to their host name.
+  const unnamed = await page({ scopes: ['a1:read'] });
+  assert.match(unnamed, /<h1>two\.example\.com · /);
+  assert.doesNotMatch(unnamed, /connection_name/);
 });

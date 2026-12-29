@@ -346,11 +346,52 @@ export function appendRedirectParams(redirectUri, params) {
   return redirect.href;
 }
 
+const COLOR_HEX = Object.freeze({
+  violet: ['#7c3aed', '#a78bfa'], sky: ['#0284c7', '#38bdf8'], emerald: ['#059669', '#34d399'],
+  orange: ['#ea580c', '#fb923c'], pink: ['#db2777', '#f472b6'], indigo: ['#4f46e5', '#818cf8'],
+  teal: ['#0d9488', '#2dd4bf'], red: ['#dc2626', '#f87171'], amber: ['#d97706', '#fbbf24'],
+  blue: ['#2563eb', '#60a5fa'],
+});
+
+// Fixed stylesheet: no scripts, remote resources or inline style attributes. Its SHA-256
+// is the only style source the consent page's CSP allows.
+export const CONSENT_CSS =
+  ':root{color-scheme:light dark;--bg:#f3f4f6;--card:#fff;--fg:#111827;--mut:#4b5563;--bd:#d1d5db;--acc:#1d4ed8;--accfg:#fff;--code:#eef2f7;--warn:#92400e;--warnbg:#fffbeb;--warnbd:#f59e0b}' +
+  '@media(prefers-color-scheme:dark){:root{--bg:#0b0f17;--card:#161b26;--fg:#f3f4f6;--mut:#aab2c0;--bd:#374151;--acc:#60a5fa;--accfg:#0b0f17;--code:#222a38;--warn:#fde68a;--warnbg:#2a2110;--warnbd:#b45309}}' +
+  '*{box-sizing:border-box}' +
+  'body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}' +
+  'main{width:100%;max-width:560px;background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:24px;box-shadow:0 4px 24px rgba(0,0,0,.12)}' +
+  'h1{font-size:1.35rem;line-height:1.3;margin:0 0 16px;overflow-wrap:anywhere}' +
+  'dl{margin:0 0 16px;display:grid;gap:10px}dt{font-size:.8rem;color:var(--mut)}dd{margin:0;overflow-wrap:anywhere}' +
+  'code{background:var(--code);padding:1px 5px;border-radius:5px;font:.9em ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere;word-break:break-all}' +
+  'p{margin:0 0 12px}.note{border:1px solid var(--warnbd);background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 12px}' +
+  'label.f{display:block;font-weight:600;margin:0 0 4px}' +
+  'input:not([type=radio]){display:block;width:100%;min-height:44px;margin:4px 0 14px;padding:8px 12px;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--bd);border-radius:8px}' +
+  'fieldset{border:0;margin:0 0 14px;padding:0}legend{font-weight:600;padding:0;margin-bottom:6px}' +
+  '.colors{display:flex;flex-wrap:wrap;gap:8px;align-items:center}' +
+  '.colors input{position:absolute;opacity:0;width:1px;height:1px}' +
+  '.sw{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:4px 10px;border:2px solid var(--bd);border-radius:999px;cursor:pointer;font-size:.9rem}' +
+  '.sw::before{content:"";width:18px;height:18px;border-radius:50%;background:var(--c,transparent);border:1px solid var(--bd)}' +
+  '.colors input:checked+.sw{border-color:var(--acc);background:var(--code);font-weight:600}' +
+  '.colors input:focus-visible+.sw{outline:3px solid var(--acc);outline-offset:2px}' +
+  '.pv{display:none;margin-top:6px;padding:6px 12px;border-radius:8px;border:1px solid var(--bd);border-left:10px solid var(--c);font-size:.9rem}' +
+  Object.keys(COLOR_HEX).map((n) => `#c-${n}:checked~.pv,#c-default:checked+.c-${n}~.pv{display:block;--c:var(--k-${n})}`).join('') +
+  '.btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:8px}' +
+  'button{flex:1 1 140px;min-height:48px;padding:10px 16px;font:inherit;font-weight:600;border-radius:10px;border:2px solid var(--acc);cursor:pointer;background:transparent;color:var(--fg)}' +
+  'button[value=allow]{background:var(--acc);color:var(--accfg)}' +
+  'button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}' +
+  ':root{' + Object.entries(COLOR_HEX).map(([n, [l]]) => `--k-${n}:${l}`).join(';') + '}' +
+  '@media(prefers-color-scheme:dark){:root{' + Object.entries(COLOR_HEX).map(([n, [, d]]) => `--k-${n}:${d}`).join(';') + '}}' +
+  Object.keys(COLOR_HEX).map((n) => `.c-${n}{--c:var(--k-${n})}`).join('');
+const CONSENT_CSS_HASH = createHash('sha256').update(CONSENT_CSS).digest('base64');
+
 export function consentCspHeader(redirectUri) {
   return (
     "default-src 'none'; form-action 'self' " +
     new URL(redirectUri).origin +
-    "; frame-ancestors 'none'; base-uri 'none'"
+    "; frame-ancestors 'none'; base-uri 'none'; style-src 'sha256-" +
+    CONSENT_CSS_HASH +
+    "'"
   );
 }
 
@@ -372,7 +413,12 @@ export function renderConsentPage({
   scopes,
   ticket,
   googleOwner = false,
+  // False for resources that are not A1 (decided by the issuer from its own validated
+  // resource config, never from client-supplied values): hides A1 workspace-label and
+  // OpenAI event-webhook UI that does not apply to them.
+  a1Features = true,
 }) {
+  const isRc = !a1Features;
   const familyLabel =
     actor === 'dots'
       ? 'OpenAI'
@@ -386,19 +432,21 @@ export function renderConsentPage({
   const hasWrite = scopes.includes('paseo') || scopes.includes('a1:write');
   const hasEvents = actor === 'dots' && hasRead;
 
-  const eventNote = hasEvents
+  const eventNote = isRc
+    ? 'Access is limited to the permission and service listed on this page.'
+    : hasEvents
     ? 'Verified OpenAI callback: allowed MCP scopes plus OpenAI event webhooks.'
     : 'Standard MCP access only: webhook event callbacks are not enabled for this request.';
 
   let resourceHtml;
   if (resourceName) {
     const scopeNotes = [];
-    if (scopes.includes('a1:read') && !scopes.includes('a1:write')) {
+    if (a1Features && scopes.includes('a1:read') && !scopes.includes('a1:write')) {
       scopeNotes.push(
         'Read-only A1 access: read projects, workspaces, conversations, terminal output, and usage. Write actions, agent control, and terminal execution are not granted.'
       );
     }
-    if (scopes.includes('a1:write')) {
+    if (a1Features && scopes.includes('a1:write')) {
       scopeNotes.push(
         'Warning: a1:write grants write and execution control on this resource, including starting and controlling agents, answering permission requests, creating terminals and sending terminal keystrokes, and starting/stopping workspace scripts.'
       );
@@ -435,15 +483,18 @@ export function renderConsentPage({
       '</p>';
   }
 
-  const colorOptions =
-    '<option value="">Default (' +
-    escapeHtml(defaultLabel.color) +
-    ')</option>' +
-    LABEL_COLORS.map((c) => '<option value="' + c + '">' + c + '</option>').join('');
+  const colorRadios =
+    '<input type="radio" id="c-default" name="connection_color" value="" checked>' +
+    '<label class="sw c-' + escapeHtml(defaultLabel.color) + '" for="c-default">Default (' + escapeHtml(defaultLabel.color) + ')</label>' +
+    LABEL_COLORS.map(
+      (c) => '<input type="radio" id="c-' + c + '" name="connection_color" value="' + c + '"><label class="sw c-' + c + '" for="c-' + c + '">' + c + '</label>'
+    ).join('') +
+    '<span class="pv">Selected label color preview</span>';
 
   return (
-    '<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>Connect to Paseo</title>' +
+    '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>Connect to ' + escapeHtml(headingPrefix) + '</title>' +
+    '<style>' + CONSENT_CSS + '</style><body><main>' +
     '<h1>' +
     escapeHtml(headingPrefix) +
     ' · ' +
@@ -462,7 +513,7 @@ export function renderConsentPage({
     '<dt>Requested scope</dt><dd><code>' +
     escapeHtml(scopes.join(' ')) +
     '</code></dd>' +
-    '<dt>Event route policy</dt><dd>' +
+    '<dt>' + (isRc ? 'Access policy' : 'Event route policy') + '</dt><dd>' +
     escapeHtml(eventNote) +
     '</dd>' +
     '</dl>' +
@@ -474,15 +525,16 @@ export function renderConsentPage({
     '<input type="hidden" name="ticket" value="' +
     escapeHtml(ticket) +
     '">' +
-    '<p><label>Connection label name (optional) <input name="connection_name" type="text" maxlength="64" placeholder="' +
-    escapeHtml(defaultLabel.name) +
-    '"></label></p>' +
-    '<p><label>Connection label color <select name="connection_color">' +
-    colorOptions +
-    '</select></label></p>' +
-    (googleOwner ? '' : '<p><label>Owner password <input name="password" type="password" required autocomplete="current-password"></label></p>') +
-    '<button type="submit" name="decision" value="allow">Allow connection</button> ' +
-    '<button type="submit" name="decision" value="deny" formnovalidate>Deny</button>' +
-    '</form></html>'
+    (isRc
+      ? ''
+      : '<label class="f" for="cn">Connection label name (optional)</label><input id="cn" name="connection_name" type="text" maxlength="64" placeholder="' +
+        escapeHtml(defaultLabel.name) +
+        '"><fieldset><legend>Connection label color</legend><div class="colors">' +
+        colorRadios +
+        '</div></fieldset>') +
+    (googleOwner ? '' : '<label class="f" for="pw">Owner password</label><input id="pw" name="password" type="password" required autocomplete="current-password">') +
+    '<div class="btns"><button type="submit" name="decision" value="allow">Allow connection</button>' +
+    '<button type="submit" name="decision" value="deny" formnovalidate>Deny</button></div>' +
+    '</form></main></body></html>'
   );
 }

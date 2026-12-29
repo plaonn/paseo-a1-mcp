@@ -133,7 +133,8 @@ async function setup(
     assert.equal(approvePage.status, 200);
     const html = await approvePage.text();
     assert.match(html, /Muse \(pre-configured\)/);
-    assert.match(html, /Royale/);
+    assert.match(html, /<h1>Royale · Muse \(pre-configured\)<\/h1>/);
+    assert.doesNotMatch(html, /Paseo A1|connection_name|connection_color|webhook/i);
     const ticket = new URL(loc, ISSUER).searchParams.get('ticket');
     const postRes = await form('/approve', { ticket, decision: 'allow' }, { Origin: ISSUER, Cookie: cookies });
     let callbackUrl;
