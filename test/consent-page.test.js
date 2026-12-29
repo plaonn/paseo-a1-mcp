@@ -34,6 +34,8 @@ test('A1 consent page keeps form contract, label fields and sanitization', () =>
 test('RC consent page uses the service title and hides A1 label fields', () => {
   const html = renderConsentPage({
     ...base,
+    headingPrefix: 'Remote Computer',
+    a1Features: false,
     resourceName: 'Remote Computer',
     resourceUri: 'https://rc.example/mcp',
     scopes: ['rc:use'],
@@ -45,6 +47,24 @@ test('RC consent page uses the service title and hides A1 label fields', () => {
   assert.doesNotMatch(html, /connection_name|connection_color/);
   assert.match(html, /rc:use/);
   assert.match(html, /https:\/\/chatgpt\.com\/cb/);
+});
+
+test('generic non-A1 resource (Royale) is titled by the server resource, not scope or client name', () => {
+  const html = renderConsentPage({
+    ...base,
+    headingPrefix: 'Royale',
+    a1Features: false,
+    claimedName: 'Paseo A1',
+    resourceName: 'Royale',
+    resourceUri: 'https://royale.example/mcp',
+    scopes: ['royale:read', 'a1:read'],
+    actor: 'client',
+    verifiedLabel: 'Muse',
+  });
+  assert.match(html, /<h1>Royale · Muse \(pre-configured\)<\/h1>/);
+  assert.match(html, /<title>Connect to Royale<\/title>/);
+  assert.doesNotMatch(html, /<h1>[^<]*Paseo A1/);
+  assert.doesNotMatch(html, /connection_name|connection_color|webhook/i);
 });
 
 test('CSP adds only the fixed stylesheet hash', () => {

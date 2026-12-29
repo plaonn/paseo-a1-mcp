@@ -2,7 +2,7 @@ import express from 'express';
 import { createPrivateKey, createPublicKey, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { SignJWT, calculateJwkThumbprint, exportJWK, exportPKCS8, generateKeyPair } from 'jose';
+import { SignJWT, calculateJwkThumbprint, compactVerify, exportJWK, exportPKCS8, generateKeyPair, jwtVerify } from 'jose';
 import { authorizationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/authorize.js';
 import { tokenHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/token.js';
 import { revocationHandler } from '@modelcontextprotocol/sdk/server/auth/handlers/revoke.js';
@@ -62,13 +62,20 @@ import { bindingCookie, bindingName, loadGoogleOwner, ownerCheck } from './googl
 //   revalidates revocation after signing, eliminating the concurrent refresh/revoke race.
 
 const SCOPE_RE = /^[a-z0-9]+:[a-z0-9_-]+$/;
+const ACTOR_RE = /^[a-z0-9_-]{1,32}$/;
+const STATIC_CLIENT_ID_RE = /^[A-Za-z0-9_-]{16,128}$/;
+const INTROSPECT_CLIENT_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const REVOCATION_TOMBSTONE_MS = 10 * 60 * 1000;
+const DURABLE_CHAIN_REVOKE_MS = 30 * 86_400_000 + 60_000;
+const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const valid = (s) => typeof s === 'string' && HASH_RE.test(s);
 const safeEqual = (a, b) => {
   const x = Buffer.from(a),
     y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
 };
+
+const LEGACY_A1_RESOURCE_NAME = 'Paseo A1';
 
 export function loadIssuerSettings(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error('Invalid issuer.json');
@@ -83,6 +90,7 @@ export function loadIssuerSettings(raw) {
   if (!Array.isArray(raw.resources) || raw.resources.length === 0)
     throw Error('Invalid issuer.json: resources is required');
   const seen = new Set();
+  const seenIntrospect = new Set();
   const resources = raw.resources.map((r) => {
     let u;
     try {
@@ -100,12 +108,113 @@ export function loadIssuerSettings(raw) {
     const ownerAuth = r.owner_auth === undefined ? 'password' : r.owner_auth;
     if (!['password', 'google'].includes(ownerAuth) || Object.hasOwn(r, 'ownerAuth'))
       throw Error('Invalid issuer.json: resource owner_auth');
-    return { uri: u.href, name: String(r.name ?? u.host).slice(0, 80), scopes: [...new Set(r.scopes)], ownerAuth };
+    if (Object.hasOwn(r, 'allowedActors')) throw Error('Invalid issuer.json: resource allowed_actors');
+    let allowedActors;
+    if (r.allowed_actors !== undefined) {
+      if (
+        !Array.isArray(r.allowed_actors) ||
+        r.allowed_actors.length === 0 ||
+        !r.allowed_actors.every((a) => typeof a === 'string' && ACTOR_RE.test(a))
+      )
+        throw Error('Invalid issuer.json: resource allowed_actors');
+      allowedActors = [...new Set(r.allowed_actors)];
+    }
+    let introspection;
+    if (r.introspection !== undefined) {
+      const cfg = r.introspection;
+      if (
+        !cfg ||
+        typeof cfg !== 'object' ||
+        Array.isArray(cfg) ||
+        Object.hasOwn(cfg, 'clientId') ||
+        Object.hasOwn(cfg, 'secretHash') ||
+        typeof cfg.client_id !== 'string' ||
+        !INTROSPECT_CLIENT_RE.test(cfg.client_id) ||
+        !valid(cfg.secret_hash)
+      )
+        throw Error('Invalid issuer.json: resource introspection');
+      if (seenIntrospect.has(cfg.client_id)) throw Error('Invalid issuer.json: duplicate introspection client_id');
+      seenIntrospect.add(cfg.client_id);
+      introspection = { clientId: cfg.client_id, secretHash: cfg.secret_hash };
+    }
+    return {
+      uri: u.href,
+      name: String(r.name ?? u.host).slice(0, 80),
+      scopes: [...new Set(r.scopes)],
+      ownerAuth,
+      allowedActors,
+      introspection,
+    };
   });
+  if (Object.hasOwn(raw, 'staticClients')) throw Error('Invalid issuer.json: static_clients');
+  const staticClients = [];
+  if (raw.static_clients !== undefined) {
+    if (!Array.isArray(raw.static_clients) || raw.static_clients.length > 64)
+      throw Error('Invalid issuer.json: static_clients');
+    const seenClients = new Set();
+    for (const c of raw.static_clients) {
+      if (!c || typeof c !== 'object' || Array.isArray(c)) throw Error('Invalid issuer.json: static_clients');
+      if (Object.hasOwn(c, 'clientId') || Object.hasOwn(c, 'redirectUris') || Object.hasOwn(c, 'returnMode'))
+        throw Error('Invalid issuer.json: static_clients');
+      if (
+        typeof c.client_id !== 'string' ||
+        !STATIC_CLIENT_ID_RE.test(c.client_id) ||
+        c.client_id.startsWith('cli_') ||
+        seenClients.has(c.client_id)
+      )
+        throw Error('Invalid issuer.json: static client_id');
+      seenClients.add(c.client_id);
+      if (typeof c.name !== 'string' || !c.name.trim() || c.name.length > 80)
+        throw Error('Invalid issuer.json: static client name');
+      if (typeof c.actor !== 'string' || !ACTOR_RE.test(c.actor) || ['dots', 'claude', 'client'].includes(c.actor))
+        throw Error('Invalid issuer.json: static client actor');
+      if (!Array.isArray(c.redirect_uris) || c.redirect_uris.length === 0 || c.redirect_uris.length > 4)
+        throw Error('Invalid issuer.json: static client redirect_uris');
+      const redirectUris = c.redirect_uris.map((uri) => {
+        if (typeof uri !== 'string' || validateRedirectUri(uri) !== uri)
+          throw Error('Invalid issuer.json: static client redirect_uri');
+        if (new URL(uri).protocol !== 'https:' || identify(uri))
+          throw Error('Invalid issuer.json: static client redirect_uri must be exact non-DCR https');
+        return uri;
+      });
+      if (!Array.isArray(c.resources) || c.resources.length === 0)
+        throw Error('Invalid issuer.json: static client resources');
+      const clientResources = [
+        ...new Set(
+          c.resources.map((uri) => {
+            let parsed;
+            try {
+              parsed = new URL(uri);
+            } catch {
+              throw Error('Invalid issuer.json: static client resource');
+            }
+            if (!seen.has(parsed.href)) throw Error('Invalid issuer.json: static client unknown resource');
+            return parsed.href;
+          })
+        ),
+      ];
+      const returnMode = c.return_mode === undefined ? 'redirect' : c.return_mode;
+      if (!['redirect', 'page'].includes(returnMode))
+        throw Error('Invalid issuer.json: static client return_mode');
+      staticClients.push({
+        client_id: c.client_id,
+        client_name: c.name.trim(),
+        actor: c.actor,
+        redirect_uris: [...new Set(redirectUris)],
+        resources: clientResources,
+        returnMode,
+        static: true,
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        scope: undefined,
+      });
+    }
+  }
   const googleOwner = raw.google_owner === undefined ? undefined : loadGoogleOwner(raw.google_owner);
   if (Boolean(googleOwner) !== resources.some((r) => r.ownerAuth === 'google'))
     throw Error('Invalid issuer.json: google_owner and a resource with owner_auth "google" go together');
-  return { issuer: raw.issuer, listen, accessTtl, resources, googleOwner };
+  return { issuer: raw.issuer, listen, accessTtl, resources, staticClients, googleOwner };
 }
 
 function writeJson(file, value) {
@@ -129,6 +238,68 @@ function loadJsonMap(file, label) {
   return out;
 }
 
+function loadAccessState(file) {
+  const empty = () => ({
+    active: Object.create(null),
+    revoked_chains: Object.create(null),
+    revoked_jtis: Object.create(null),
+  });
+  if (!existsSync(file)) return empty();
+  const raw = JSON.parse(readFileSync(file, 'utf8'));
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.version !== 1) {
+    throw Error('Invalid access.json; refusing to start (fail closed)');
+  }
+  const out = empty();
+  if (!raw.active || typeof raw.active !== 'object' || Array.isArray(raw.active)) {
+    throw Error('Invalid access.json active map; refusing to start (fail closed)');
+  }
+  for (const [k, v] of Object.entries(raw.active)) {
+    if (!v || typeof v !== 'object' || Array.isArray(v) || typeof v.until !== 'number') {
+      throw Error('Invalid access.json active entry; refusing to start (fail closed)');
+    }
+    out.active[k] = v;
+  }
+  for (const bucket of ['revoked_chains', 'revoked_jtis']) {
+    if (!raw[bucket] || typeof raw[bucket] !== 'object' || Array.isArray(raw[bucket])) {
+      throw Error(`Invalid access.json ${bucket}; refusing to start (fail closed)`);
+    }
+    for (const [k, v] of Object.entries(raw[bucket])) {
+      if (typeof v !== 'number' || !Number.isFinite(v)) {
+        throw Error(`Invalid access.json ${bucket} entry; refusing to start (fail closed)`);
+      }
+      out[bucket][k] = v;
+    }
+  }
+  return out;
+}
+
+function cloneNullMap(src) {
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(src)) out[k] = v;
+  return out;
+}
+
+function pruneMapByUntil(src, t) {
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(src)) {
+    if (v && typeof v.until === 'number' && v.until > t) out[k] = v;
+  }
+  return out;
+}
+
+function serializeAccessState(state, t) {
+  const active = pruneMapByUntil(state.active, t);
+  const revoked_chains = Object.create(null);
+  const revoked_jtis = Object.create(null);
+  for (const [k, until] of Object.entries(state.revoked_chains)) {
+    if (until > t) revoked_chains[k] = until;
+  }
+  for (const [k, until] of Object.entries(state.revoked_jtis)) {
+    if (until > t) revoked_jtis[k] = until;
+  }
+  return { version: 1, active, revoked_chains, revoked_jtis };
+}
+
 async function loadSigningKey(dir) {
   const file = join(dir, 'signing-key.pem');
   let privateKey;
@@ -137,9 +308,10 @@ async function loadSigningKey(dir) {
     ({ privateKey } = await generateKeyPair('ES256', { extractable: true }));
     writeFileSync(file, await exportPKCS8(privateKey), { mode: 0o600, flag: 'wx', flush: true });
   }
-  const publicJwk = await exportJWK(createPublicKey(privateKey));
+  const publicKey = createPublicKey(privateKey);
+  const publicJwk = await exportJWK(publicKey);
   const kid = await calculateJwkThumbprint(publicJwk);
-  return { privateKey, jwk: { ...publicJwk, kid, alg: 'ES256', use: 'sig' }, kid };
+  return { privateKey, publicKey, jwk: { ...publicJwk, kid, alg: 'ES256', use: 'sig' }, kid };
 }
 
 function isRecognizedStoredClient(c) {
@@ -163,6 +335,7 @@ export async function createIssuer(
     refreshGraceMs = 60_000,
     rateLimit,
     registerRateLimit,
+    introspectRateLimit,
   } = {}
 ) {
   const settings = loadIssuerSettings(settingsRaw);
@@ -171,14 +344,22 @@ export async function createIssuer(
   const origin = settings.issuer;
   const key = await loadSigningKey(dir);
   const clientsFile = join(dir, 'clients.json'),
-    refreshFile = join(dir, 'refresh.json');
+    refreshFile = join(dir, 'refresh.json'),
+    accessFile = join(dir, 'access.json');
+  const staticClients = new Map(settings.staticClients.map((c) => [c.client_id, c]));
+  const introspectors = new Map(
+    settings.resources.filter((r) => r.introspection).map((r) => [r.introspection.clientId, r])
+  );
   const clients = loadJsonMap(clientsFile, 'clients.json');
-  const refresh = loadJsonMap(refreshFile, 'refresh.json');
+  let refresh = loadJsonMap(refreshFile, 'refresh.json');
+  // Noninterference: access.json is ONLY read/written when at least one resource enables introspection.
+  let accessState = introspectors.size > 0 ? loadAccessState(accessFile) : null;
   const tickets = new Map(),
     codes = new Map();
   // Short-lived in-memory revocation tombstones eliminate the async SignJWT.sign() race.
   const revokedChains = new Map();
   const revokedKeys = new Map();
+  const revokedJtis = new Map();
   // Ephemeral in-memory bridge for stateless recognized callbacks between /authorize and /approve.
   const pendingRecognized = new Map();
 
@@ -190,6 +371,16 @@ export async function createIssuer(
         : { windowMs: 3600_000, max: 20 };
   const ipLimiter = effectiveRegLimit ? createIpRateLimiter(effectiveRegLimit) : null;
 
+  const effectiveIntrospectAuthLimit =
+    introspectRateLimit !== undefined
+      ? introspectRateLimit
+      : rateLimit === false
+        ? false
+        : { windowMs: 15 * 60_000, max: 20 };
+  const introspectFailLimiter = effectiveIntrospectAuthLimit ? createIpRateLimiter(effectiveIntrospectAuthLimit) : null;
+  const introspectCallLimiter =
+    rateLimit === false ? null : createIpRateLimiter({ windowMs: 60_000, max: 600 });
+
   const resourceFor = (uri) => settings.resources.find((r) => r.uri === uri);
   const checkOwner = settings.googleOwner && ownerCheck(settings.googleOwner, { origin });
   const ownerMark = settings.googleOwner && digest(settings.googleOwner.email);
@@ -197,6 +388,7 @@ export async function createIssuer(
     const cutoff = t - REVOCATION_TOMBSTONE_MS;
     for (const [k, ts] of revokedChains) if (ts <= cutoff) revokedChains.delete(k);
     for (const [k, ts] of revokedKeys) if (ts <= cutoff) revokedKeys.delete(k);
+    for (const [k, ts] of revokedJtis) if (ts <= cutoff) revokedJtis.delete(k);
   };
   const keep = (map, value, ttlMs = TICKET_TTL_MS) => {
     const t = now();
@@ -250,11 +442,46 @@ export async function createIssuer(
   };
   const saveRefresh = () => {
     const t = now();
-    for (const k of Object.keys(refresh)) if (refresh[k].until <= t) delete refresh[k];
-    writeJson(refreshFile, refresh);
+    const pruned = pruneMapByUntil(refresh, t);
+    writeJson(refreshFile, pruned);
+    refresh = pruned;
+  };
+  const saveAccess = () => {
+    if (!accessState) return;
+    const t = now();
+    const serialized = serializeAccessState(accessState, t);
+    writeJson(accessFile, serialized);
+    accessState = {
+      active: serialized.active,
+      revoked_chains: serialized.revoked_chains,
+      revoked_jtis: serialized.revoked_jtis,
+    };
+  };
+  const isChainRevoked = (chainKey, t = now()) =>
+    Boolean(
+      chainKey &&
+        (revokedChains.has(chainKey) ||
+          (accessState && Object.hasOwn(accessState.revoked_chains, chainKey) && accessState.revoked_chains[chainKey] > t))
+    );
+  const isJtiRevoked = (jti, t = now()) =>
+    Boolean(
+      jti &&
+        (revokedJtis.has(jti) ||
+          (accessState && Object.hasOwn(accessState.revoked_jtis, jti) && accessState.revoked_jtis[jti] > t))
+    );
+  const hasLiveRefreshChain = (clientId, chainField, chainValue, t = now()) => {
+    if (!chainField || !chainValue) return false;
+    for (const k of Object.keys(refresh)) {
+      const rec = refresh[k];
+      if (rec?.client_id === clientId && rec?.[chainField] === chainValue && rec.until > t && !revokedKeys.has(k)) {
+        return true;
+      }
+    }
+    return false;
   };
   const getLiveClient = (id) => {
     if (typeof id !== 'string') return undefined;
+    if (staticClients.has(id)) return staticClients.get(id);
     if (Object.hasOwn(clients, id)) {
       const c = clients[id];
       if (!isRecognizedStoredClient(c) && typeof c?.expires_at === 'number' && c.expires_at <= now()) {
@@ -269,13 +496,16 @@ export async function createIssuer(
   };
 
   // RFC 8707: bind the grant to exactly one configured resource server.
-  function chooseResource(resource) {
+  function chooseResource(resource, staticClient) {
     if (resource === undefined) {
+      if (staticClient && staticClient.resources.length === 1) return resourceFor(staticClient.resources[0]);
       if (settings.resources.length === 1) return settings.resources[0];
       throw new InvalidTargetError('resource is required');
     }
     const found = resourceFor(resource.href);
     if (!found) throw new InvalidTargetError('Unknown resource');
+    if (staticClient && !staticClient.resources.includes(found.uri))
+      throw new InvalidTargetError('Client is not allowed for this resource');
     return found;
   }
 
@@ -293,33 +523,79 @@ export async function createIssuer(
   }) {
     const tMs = now();
     pruneTombstones(tMs);
-    const chainKey = connection_id ?? token_family ?? null;
-    if ((chainKey && revokedChains.has(chainKey)) || (sourceKey && revokedKeys.has(sourceKey))) {
+    const trackedAccess = Boolean(accessState && resourceFor(resource)?.introspection);
+    const effectiveFamily = connection_id ? undefined : (token_family ?? (trackedAccess ? newTokenFamilyId() : undefined));
+    const chainKey = connection_id ?? effectiveFamily ?? null;
+    if (isChainRevoked(chainKey, tMs) || (sourceKey && revokedKeys.has(sourceKey))) {
       throw new InvalidGrantError('Invalid refresh token');
     }
 
     for (const k of Object.keys(refresh)) if (refresh[k].until <= tMs) delete refresh[k];
     if (Object.keys(refresh).length >= MAX_TOKENS) throw new ServerError('busy');
 
-    // Synchronously pre-register the new refresh token BEFORE awaiting SignJWT.sign()
-    // so a concurrent /revoke sees and removes it immediately.
+    if (trackedAccess) {
+      for (const k of Object.keys(accessState.active)) if (accessState.active[k].until <= tMs) delete accessState.active[k];
+      if (Object.keys(accessState.active).length >= MAX_TOKENS) throw new ServerError('busy');
+    }
+
+    // Synchronously pre-register the new refresh token (and allowlisted jti when introspected)
+    // BEFORE awaiting SignJWT.sign() so a concurrent /revoke sees and removes both immediately.
     const refresh_token = randomToken();
     const newKey = digest(refresh_token);
-    refresh[newKey] = {
+    const jti = randomToken();
+    const t = Math.floor(tMs / 1000);
+    const newRefreshRec = {
       actor,
       client_id,
       resource,
       scopes,
       ...(connection_id ? { connection_id } : {}),
-      ...(!connection_id && token_family ? { token_family } : {}),
+      ...(!connection_id && effectiveFamily ? { token_family: effectiveFamily } : {}),
       ...(google_owner ? { google_owner } : {}),
       ...(connection_name ? { connection_name } : {}),
       ...(connection_color ? { connection_color } : {}),
       until: tMs + 30 * 86_400_000,
     };
-    saveRefresh();
+    const nextRefresh = cloneNullMap(refresh);
+    nextRefresh[newKey] = newRefreshRec;
+    const prunedRefresh = pruneMapByUntil(nextRefresh, tMs);
+    writeJson(refreshFile, prunedRefresh);
+    refresh = prunedRefresh;
 
-    const t = Math.floor(tMs / 1000);
+    if (trackedAccess) {
+      const nextAccess = {
+        active: cloneNullMap(accessState.active),
+        revoked_chains: cloneNullMap(accessState.revoked_chains),
+        revoked_jtis: cloneNullMap(accessState.revoked_jtis),
+      };
+      nextAccess.active[jti] = {
+        actor,
+        client_id,
+        resource,
+        ...(connection_id ? { connection_id } : {}),
+        ...(!connection_id && effectiveFamily ? { token_family: effectiveFamily } : {}),
+        ...(google_owner ? { google_owner } : {}),
+        until: (t + settings.accessTtl) * 1000,
+      };
+      try {
+        const serialized = serializeAccessState(nextAccess, tMs);
+        writeJson(accessFile, serialized);
+        accessState = {
+          active: serialized.active,
+          revoked_chains: serialized.revoked_chains,
+          revoked_jtis: serialized.revoked_jtis,
+        };
+      } catch (err) {
+        delete refresh[newKey];
+        try {
+          saveRefresh();
+        } catch {
+          /* preserve original persistence error */
+        }
+        throw err;
+      }
+    }
+
     let access_token;
     try {
       access_token = await new SignJWT({
@@ -334,26 +610,52 @@ export async function createIssuer(
         .setIssuer(origin)
         .setSubject('owner')
         .setAudience(resource)
-        .setJti(randomToken())
+        .setJti(jti)
         .setIssuedAt(t)
         .setExpirationTime(t + settings.accessTtl)
         .sign(key.privateKey);
     } catch (err) {
       delete refresh[newKey];
-      saveRefresh();
+      try {
+        saveRefresh();
+      } catch {
+        /* preserve sign error */
+      }
+      if (trackedAccess && Object.hasOwn(accessState.active, jti)) {
+        delete accessState.active[jti];
+        try {
+          saveAccess();
+        } catch {
+          /* preserve sign error */
+        }
+      }
       throw err;
     }
 
     // Revalidate after async signing: if /revoke ran while signing, abort and never return tokens.
+    const postNow = now();
     if (
       !Object.hasOwn(refresh, newKey) ||
-      refresh[newKey].until <= now() ||
-      (chainKey && revokedChains.has(chainKey)) ||
-      (sourceKey && revokedKeys.has(sourceKey))
+      refresh[newKey].until <= postNow ||
+      isChainRevoked(chainKey, postNow) ||
+      (sourceKey && revokedKeys.has(sourceKey)) ||
+      (trackedAccess && (!Object.hasOwn(accessState.active, jti) || accessState.active[jti].until <= postNow || isJtiRevoked(jti, postNow)))
     ) {
       if (Object.hasOwn(refresh, newKey)) {
         delete refresh[newKey];
-        saveRefresh();
+        try {
+          saveRefresh();
+        } catch {
+          /* already fail-closed via tombstones */
+        }
+      }
+      if (trackedAccess && Object.hasOwn(accessState.active, jti)) {
+        delete accessState.active[jti];
+        try {
+          saveAccess();
+        } catch {
+          /* already fail-closed via tombstones */
+        }
       }
       throw new InvalidGrantError('Refresh token was revoked');
     }
@@ -369,11 +671,19 @@ export async function createIssuer(
 
   function consent(res, ticket, info) {
     const resource = resourceFor(info.resource);
+    // Title and heading always come from the operator-validated resource name. A1-only
+    // presentation (label fields, OpenAI event notes) is never inferred from scopes: it is
+    // limited to the legacy A1 identity, i.e. the exact operator-set name 'Paseo A1'.
+    // (A1 resources with another or no name get the generic, resource-titled page; the
+    // label POST fields are still accepted and issued unchanged.)
+    const a1Resource = resource.name === LEGACY_A1_RESOURCE_NAME;
     res.setHeader('Referrer-Policy', 'strict-origin');
     res.setHeader('Content-Security-Policy', consentCspHeader(info.redirect_uri));
     res.status(200).type('html').send(renderConsentPage({
-      headingPrefix: 'Paseo A1',
+      headingPrefix: resource.name,
+      a1Features: a1Resource,
       actor: info.actor,
+      verifiedLabel: info.verified_label,
       claimedName: info.claimed_name,
       redirectUri: info.redirect_uri,
       resourceName: resource.name,
@@ -401,10 +711,13 @@ export async function createIssuer(
       if (!valid(params.codeChallenge)) throw new InvalidRequestError('bad code_challenge');
       const state = validateState(params.state);
       if (!state) throw new InvalidRequestError('state is required');
-      const resource = chooseResource(params.resource);
+      const staticClient = staticClients.get(client.client_id);
+      const resource = chooseResource(params.resource, staticClient);
+      const actor = staticClient ? staticClient.actor : actorForRedirectUri(params.redirectUri);
+      if (resource.allowedActors && !resource.allowedActors.includes(actor))
+        throw new InvalidRequestError('Client is not allowed for this resource');
       const scopes = params.scopes?.length ? [...new Set(params.scopes)] : resource.scopes;
       if (!scopes.every((s) => resource.scopes.includes(s))) throw new InvalidScopeError('Unsupported scope');
-      const actor = actorForRedirectUri(params.redirectUri);
       const bind = resource.ownerAuth === 'google' ? randomToken() : undefined;
       let ticket;
       try {
@@ -419,12 +732,13 @@ export async function createIssuer(
             resource: resource.uri,
             scopes,
             claimed_name: client.client_name,
+            ...(staticClient ? { verified_label: staticClient.client_name, return_mode: staticClient.returnMode } : {}),
             ...(bind && { bind: digest(bind) }),
           },
           TICKET_TTL_MS
         );
       } catch (err) {
-        if (actor === 'client') {
+        if (actor === 'client' || staticClient) {
           res.status(503).json({ error: 'temporarily_unavailable', error_description: 'Server busy' });
           return;
         }
@@ -463,13 +777,18 @@ export async function createIssuer(
       if (!old || old.until <= t || old.client_id !== client.client_id)
         throw new InvalidGrantError('Invalid refresh token');
       const existingChain = old.connection_id ?? old.token_family ?? null;
-      if (revokedKeys.has(key0) || (existingChain && revokedChains.has(existingChain))) {
+      if (revokedKeys.has(key0) || isChainRevoked(existingChain, t)) {
         throw new InvalidGrantError('Invalid refresh token');
       }
       if (resource && resource.href !== old.resource) throw new InvalidTargetError('resource mismatch');
       const current = resourceFor(old.resource);
       if (!current || old.google_owner !== (current.ownerAuth === 'google' ? ownerMark : undefined))
         throw new InvalidGrantError('Owner sign-in is required again');
+      if (current.allowedActors && !current.allowedActors.includes(old.actor))
+        throw new InvalidGrantError('Client is not allowed for this resource');
+      const staticClient = staticClients.get(client.client_id);
+      if (staticClient && (!staticClient.resources.includes(current.uri) || staticClient.actor !== old.actor))
+        throw new InvalidGrantError('Client is not allowed for this resource');
       const granted = scopes?.length ? [...new Set(scopes)] : old.scopes;
       if (!granted.every((s) => old.scopes.includes(s) && current.scopes.includes(s)))
         throw new InvalidScopeError('Scope was not granted');
@@ -494,24 +813,125 @@ export async function createIssuer(
     async revokeToken(client, { token }) {
       const t = now();
       pruneTombstones(t);
+
+      // Step 1: Resolve what is being revoked WITHOUT mutating durable maps yet.
+      // Untrusted JWT parsing errors are caught narrowly; storage errors MUST propagate (HTTP 500).
+      let matchedRefreshKey = null;
+      let matchedJti = null;
+      let jtiUntil = t + settings.accessTtl * 1000 + 60_000;
+      let chainField = null;
+      let chainValue = null;
+      let trackedResource = false;
+
       const key0 = digest(token);
       const old = Object.hasOwn(refresh, key0) ? refresh[key0] : undefined;
       if (old?.client_id === client.client_id) {
-        const chainField = old.connection_id ? 'connection_id' : old.token_family ? 'token_family' : null;
-        const chainValue = chainField ? old[chainField] : null;
-        revokedKeys.set(key0, t);
-        if (chainValue) revokedChains.set(chainValue, t);
-        delete refresh[key0];
-        // Also clear all grace-window predecessors and pre-inserted in-flight successors in this chain.
+        matchedRefreshKey = key0;
+        chainField = old.connection_id ? 'connection_id' : old.token_family ? 'token_family' : null;
+        chainValue = chainField ? old[chainField] : null;
+        trackedResource = Boolean(accessState && resourceFor(old.resource)?.introspection);
+      } else if (typeof token === 'string' && token.length <= 4096 && token.split('.').length === 3) {
+        let payload = null;
+        try {
+          const { payload: rawPayload, protectedHeader } = await compactVerify(token, key.publicKey, {
+            algorithms: ['ES256'],
+          });
+          if (protectedHeader.alg === 'ES256' && protectedHeader.typ === 'at+jwt') {
+            payload = JSON.parse(Buffer.from(rawPayload).toString('utf8'));
+          }
+        } catch {
+          /* RFC 7009: invalid or foreign tokens return 200 without revealing state */
+          return;
+        }
+        if (!payload || payload.iss !== origin || payload.client_id !== client.client_id || typeof payload.jti !== 'string') {
+          return;
+        }
+        matchedJti = payload.jti;
+        jtiUntil = Math.max(t, (Number(payload.exp) || 0) * 1000) + 60_000;
+        const active = accessState && Object.hasOwn(accessState.active, matchedJti) ? accessState.active[matchedJti] : undefined;
+        chainField = active?.connection_id
+          ? 'connection_id'
+          : active?.token_family
+            ? 'token_family'
+            : typeof payload.connection_id === 'string'
+              ? 'connection_id'
+              : null;
+        chainValue = chainField ? (active?.[chainField] ?? payload[chainField]) : null;
+        trackedResource = Boolean(accessState && (active || (typeof payload.aud === 'string' && resourceFor(payload.aud)?.introspection)));
+      } else {
+        return;
+      }
+
+      // Step 2: Prepare copy-on-write next snapshots and mark in-memory fail-closed tombstones immediately.
+      if (matchedRefreshKey) revokedKeys.set(matchedRefreshKey, t);
+      if (matchedJti) revokedJtis.set(matchedJti, t);
+      if (chainValue) revokedChains.set(chainValue, t);
+
+      const nextRefresh = cloneNullMap(refresh);
+      let refreshChanged = false;
+      if (matchedRefreshKey && Object.hasOwn(nextRefresh, matchedRefreshKey)) {
+        delete nextRefresh[matchedRefreshKey];
+        refreshChanged = true;
+      }
+      if (chainField && chainValue) {
+        for (const k of Object.keys(nextRefresh)) {
+          if (nextRefresh[k]?.client_id === client.client_id && nextRefresh[k]?.[chainField] === chainValue) {
+            revokedKeys.set(k, t);
+            delete nextRefresh[k];
+            refreshChanged = true;
+          }
+        }
+      }
+
+      let nextAccess = null;
+      let accessChanged = false;
+      if (accessState && trackedResource) {
+        nextAccess = {
+          active: cloneNullMap(accessState.active),
+          revoked_chains: cloneNullMap(accessState.revoked_chains),
+          revoked_jtis: cloneNullMap(accessState.revoked_jtis),
+        };
+        if (matchedJti) {
+          if (Object.hasOwn(nextAccess.active, matchedJti)) delete nextAccess.active[matchedJti];
+          nextAccess.revoked_jtis[matchedJti] = Math.max(nextAccess.revoked_jtis[matchedJti] ?? 0, jtiUntil);
+          accessChanged = true;
+        }
         if (chainField && chainValue) {
-          for (const k of Object.keys(refresh)) {
-            if (refresh[k]?.client_id === client.client_id && refresh[k]?.[chainField] === chainValue) {
-              revokedKeys.set(k, t);
-              delete refresh[k];
+          nextAccess.revoked_chains[chainValue] = Math.max(
+            nextAccess.revoked_chains[chainValue] ?? 0,
+            t + DURABLE_CHAIN_REVOKE_MS
+          );
+          accessChanged = true;
+          for (const k of Object.keys(nextAccess.active)) {
+            const rec = nextAccess.active[k];
+            if (rec?.client_id === client.client_id && rec?.[chainField] === chainValue) {
+              revokedJtis.set(k, t);
+              nextAccess.revoked_jtis[k] = Math.max(nextAccess.revoked_jtis[k] ?? 0, Math.max(t, rec.until) + 60_000);
+              delete nextAccess.active[k];
             }
           }
         }
-        saveRefresh();
+      }
+
+      // Step 3: Persist access.json (with durable chain+jti tombstones) FIRST, before refresh.json.
+      // - If access.json write fails: refresh.json and in-memory refresh/access stay intact, HTTP 500 is
+      //   returned, and a subsequent retry (before or after restart) finds and revokes the full chain.
+      // - If access.json succeeds and refresh.json write fails: HTTP 500 is returned, access.json already
+      //   durably blocks BOTH /introspect AND /token refresh across restarts, and a retry still finds and
+      //   cleans refresh.json to HTTP 200.
+      if (accessChanged && nextAccess) {
+        const serialized = serializeAccessState(nextAccess, t);
+        writeJson(accessFile, serialized);
+        accessState = {
+          active: serialized.active,
+          revoked_chains: serialized.revoked_chains,
+          revoked_jtis: serialized.revoked_jtis,
+        };
+      }
+      if (refreshChanged) {
+        const pruned = pruneMapByUntil(nextRefresh, t);
+        writeJson(refreshFile, pruned);
+        refresh = pruned;
       }
     },
   };
@@ -609,7 +1029,9 @@ export async function createIssuer(
       return res.status(400).json({ error: 'invalid_request', error_description: 'Invalid nonce' });
     }
 
-    if (actorForRedirectUri(resolvedRedirect) === 'client') {
+    const staticClient = staticClients.get(client.client_id);
+    const resolvedActor = staticClient ? staticClient.actor : actorForRedirectUri(resolvedRedirect);
+    if (resolvedActor === 'client' || staticClient) {
       if (
         p.response_type !== 'code' ||
         !valid(p.code_challenge) ||
@@ -621,12 +1043,15 @@ export async function createIssuer(
       let resourceObj;
       try {
         if (p.resource !== undefined) {
-          resourceObj = chooseResource(new URL(p.resource));
+          resourceObj = chooseResource(new URL(p.resource), staticClient);
         } else {
-          resourceObj = chooseResource(undefined);
+          resourceObj = chooseResource(undefined, staticClient);
         }
       } catch {
         return res.status(400).json({ error: 'invalid_target', error_description: 'Invalid or missing resource' });
+      }
+      if (resourceObj.allowedActors && !resourceObj.allowedActors.includes(resolvedActor)) {
+        return res.status(400).json({ error: 'invalid_request', error_description: 'Client is not allowed for this resource' });
       }
       if (p.scope !== undefined) {
         const requestedScopes = typeof p.scope === 'string' && p.scope.length ? p.scope.split(' ') : [];
@@ -687,8 +1112,12 @@ export async function createIssuer(
         return res.status(400).json({ error: 'invalid_client_metadata', error_description: 'Recognized callback must be a single URI' });
       }
       const uri = checked.value.redirect_uris[0];
+      const recognizedId = digest(uri);
+      if (staticClients.has(recognizedId)) {
+        return res.status(400).json({ error: 'invalid_client_metadata', error_description: 'client_id is reserved' });
+      }
       return res.status(201).json({
-        client_id: digest(uri),
+        client_id: recognizedId,
         redirect_uris: [uri],
         token_endpoint_auth_method: 'none',
         grant_types: ['authorization_code', 'refresh_token'],
@@ -739,6 +1168,100 @@ export async function createIssuer(
   });
 
   app.use('/revoke', revocationHandler({ provider, ...(rateLimit !== undefined ? { rateLimit } : {}) }));
+
+  if (introspectors.size > 0) {
+    app.all('/introspect', express.urlencoded({ extended: false, limit: '16kb' }), async (req, res) => {
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return res.status(405).json({ error: 'method_not_allowed' });
+      }
+      const tReq = now();
+      const reqIp = clientIpFromReq(req);
+      if (introspectCallLimiter && !introspectCallLimiter.allow(reqIp, tReq)) {
+        return res.status(429).json({ error: 'too_many_requests' });
+      }
+      const auth = /^Basic ([A-Za-z0-9+/]+=*)$/.exec(req.headers.authorization || '');
+      let caller = null;
+      if (auth) {
+        const decoded = Buffer.from(auth[1], 'base64').toString('utf8');
+        const sep = decoded.indexOf(':');
+        if (sep > 0) {
+          const id = decoded.slice(0, sep);
+          const secret = decoded.slice(sep + 1);
+          const candidate = introspectors.get(id);
+          if (candidate && safeEqual(digest(secret), candidate.introspection.secretHash)) caller = candidate;
+        }
+      }
+      if (!caller) {
+        if (introspectFailLimiter && !introspectFailLimiter.allow(reqIp, tReq)) {
+          return res.status(429).json({ error: 'too_many_requests' });
+        }
+        res.setHeader('WWW-Authenticate', 'Basic realm="introspect"');
+        return res.status(401).json({ error: 'invalid_client' });
+      }
+      const body = req.body ?? {};
+      for (const v of Object.values(body)) {
+        if (Array.isArray(v)) return res.status(400).json({ error: 'invalid_request' });
+      }
+      const token = body.token;
+      if (typeof token !== 'string' || !token || token.length > 4096 || token.split('.').length !== 3)
+        return res.status(200).json({ active: false });
+      try {
+        const tMs = now();
+        pruneTombstones(tMs);
+        const { payload } = await jwtVerify(token, key.publicKey, {
+          issuer: origin,
+          audience: caller.uri,
+          algorithms: ['ES256'],
+          typ: 'at+jwt',
+          clockTolerance: 0,
+          requiredClaims: ['exp', 'iat', 'sub', 'jti'],
+          currentDate: new Date(tMs),
+        });
+        if (payload.aud !== caller.uri) return res.status(200).json({ active: false });
+        if (typeof payload.client_id !== 'string' || typeof payload.scope !== 'string')
+          return res.status(200).json({ active: false });
+        if (isJtiRevoked(payload.jti, tMs)) return res.status(200).json({ active: false });
+        const active = accessState && Object.hasOwn(accessState.active, payload.jti) ? accessState.active[payload.jti] : undefined;
+        if (!active || active.until <= tMs || active.resource !== caller.uri || active.client_id !== payload.client_id)
+          return res.status(200).json({ active: false });
+        const chainField = active.connection_id ? 'connection_id' : active.token_family ? 'token_family' : null;
+        const chainValue = chainField ? active[chainField] : null;
+        if (!chainField || !chainValue || isChainRevoked(chainValue, tMs))
+          return res.status(200).json({ active: false });
+        if (!hasLiveRefreshChain(payload.client_id, chainField, chainValue, tMs))
+          return res.status(200).json({ active: false });
+        if (active.google_owner !== (caller.ownerAuth === 'google' ? ownerMark : undefined))
+          return res.status(200).json({ active: false });
+        const staticClient = staticClients.get(payload.client_id);
+        if (staticClient) {
+          if (!staticClient.resources.includes(caller.uri) || staticClient.actor !== payload.actor)
+            return res.status(200).json({ active: false });
+        } else if (!getLiveClient(payload.client_id) || !['dots', 'claude', 'client'].includes(payload.actor)) {
+          return res.status(200).json({ active: false });
+        }
+        if (caller.allowedActors && !caller.allowedActors.includes(payload.actor))
+          return res.status(200).json({ active: false });
+        const scopes = payload.scope.split(' ').filter(Boolean);
+        if (!scopes.length || !scopes.every((s) => caller.scopes.includes(s)))
+          return res.status(200).json({ active: false });
+        return res.status(200).json({
+          active: true,
+          iss: payload.iss,
+          sub: payload.sub,
+          aud: payload.aud,
+          client_id: payload.client_id,
+          scope: scopes.join(' '),
+          exp: payload.exp,
+          iat: payload.iat,
+          jti: payload.jti,
+          token_type: 'Bearer',
+        });
+      } catch {
+        return res.status(200).json({ active: false });
+      }
+    });
+  }
 
   const waiting = (ticket) => {
     const info = typeof ticket === 'string' && tickets.get(ticket);
@@ -848,7 +1371,28 @@ export async function createIssuer(
       },
       CODE_TTL_MS
     );
-    res.redirect(303, appendRedirectParams(info.redirect_uri, { code, state: info.state, iss: origin }));
+    const target = appendRedirectParams(info.redirect_uri, { code, state: info.state, iss: origin });
+    if (info.return_mode === 'page') {
+      const label = info.verified_label ?? 'client';
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+      res.setHeader('Refresh', '2; url=' + target);
+      return res
+        .status(200)
+        .type('text/html; charset=utf-8')
+        .send(
+          '<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Returning to ' +
+            escHtml(label) +
+            '</title><p>Returning to ' +
+            escHtml(label) +
+            '…</p><p><a href="' +
+            escHtml(target) +
+            '" rel="noreferrer">Return to ' +
+            escHtml(label) +
+            '</a></p></html>'
+        );
+    }
+    res.redirect(303, target);
   });
 
   // Safe error handler: return clean JSON without leaking stack traces or filesystem paths.

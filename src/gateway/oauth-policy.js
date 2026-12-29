@@ -404,6 +404,7 @@ export function consentCspHeader(redirectUri) {
 export function renderConsentPage({
   headingPrefix,
   actor,
+  verifiedLabel,
   claimedName,
   redirectUri,
   resourceName,
@@ -412,14 +413,20 @@ export function renderConsentPage({
   scopes,
   ticket,
   googleOwner = false,
+  // False for resources that are not A1 (decided by the issuer from its own validated
+  // resource config, never from client-supplied values): hides A1 workspace-label and
+  // OpenAI event-webhook UI that does not apply to them.
+  a1Features = true,
 }) {
-  const isRc = scopes.includes('rc:use') && !scopes.some((x) => x === 'paseo' || x.startsWith('a1:'));
+  const isRc = !a1Features;
   const familyLabel =
     actor === 'dots'
       ? 'OpenAI'
       : actor === 'claude'
         ? 'Claude'
-        : 'External MCP client (unverified)';
+        : verifiedLabel
+          ? `${verifiedLabel} (pre-configured)`
+          : 'External MCP client (unverified)';
   const defaultLabel = DEFAULT_LABELS[actor] ?? DEFAULT_CLIENT_LABEL;
   const hasRead = scopes.includes('paseo') || scopes.includes('a1:read');
   const hasWrite = scopes.includes('paseo') || scopes.includes('a1:write');
@@ -486,10 +493,10 @@ export function renderConsentPage({
 
   return (
     '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>Connect to ' + escapeHtml(isRc ? resourceName || 'Remote Computer' : 'Paseo') + '</title>' +
+    '<title>Connect to ' + escapeHtml(headingPrefix) + '</title>' +
     '<style>' + CONSENT_CSS + '</style><body><main>' +
     '<h1>' +
-    escapeHtml(isRc ? resourceName || 'Remote Computer' : headingPrefix) +
+    escapeHtml(headingPrefix) +
     ' · ' +
     escapeHtml(familyLabel) +
     '</h1>' +

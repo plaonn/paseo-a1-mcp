@@ -158,8 +158,9 @@ test('a1 issuer CLI: exact DCR callback, Google consent, PKCE, labels, JWKS and 
   assert.ok(html.includes(callback) && html.includes(secondary) && html.includes('other:use'));
   assert.match(html, /External MCP client \(unverified\)/);
   assert.match(html, /Unverified &lt;client&gt;/);
-  assert.match(html, /name="connection_name"/);
-  assert.match(html, /name="connection_color"/);
+  // Non-A1 resource: the A1 label UI is hidden, but a direct label POST stays accepted below.
+  assert.doesNotMatch(html, /name="connection_name"|name="connection_color"/);
+  assert.match(html, /<h1>two\.example\.com · External MCP client \(unverified\)<\/h1>/);
   assert.doesNotMatch(html, /password|owner@example\.com/i);
   assert.equal((await a.approve({ connection_color: 'invalid' })).status, 400);
   const allow = await a.approve({ connection_name: 'My client', connection_color: 'teal' });
@@ -342,4 +343,31 @@ test('synthetic RC resource: service title, no A1 label fields, exact approval w
   assert.equal(claims.scope, 'rc:use');
   assert.equal(claims.connection_name, undefined);
   assert.equal(claims.connection_color, undefined);
+});
+
+test('consent title and A1-only features follow the validated resource name, never a1: scopes', async (t) => {
+  const page = async (second) => {
+    const p = await fixture(t, false, { uri: secondary, owner_auth: 'google', ...second });
+    const res = await (await p.begin()).page();
+    assert.equal(res.status, 200);
+    return res.text();
+  };
+  // Another service that merely has an a1: scope configured stays specific and generic.
+  const other = await page({ name: 'Royale Deck', scopes: ['a1:write', 'royale:read'] });
+  assert.match(other, /<h1>Royale Deck · External MCP client \(unverified\)<\/h1>/);
+  assert.match(other, /<title>Connect to Royale Deck<\/title>/);
+  assert.doesNotMatch(other, /Paseo A1|connection_name|connection_color|webhook/i);
+  // A custom-named A1-like resource is titled by its name, without A1-only presentation.
+  const custom = await page({ name: 'Acme A1 Gateway', scopes: ['a1:read', 'a1:write'] });
+  assert.match(custom, /<h1>Acme A1 Gateway · /);
+  assert.match(custom, /<title>Connect to Acme A1 Gateway<\/title>/);
+  assert.doesNotMatch(custom, /connection_name|webhook/i);
+  // Legacy A1 identity keeps the label UI.
+  const a1 = await page({ name: 'Paseo A1', scopes: ['a1:read', 'a1:write'] });
+  assert.match(a1, /<h1>Paseo A1 · /);
+  assert.match(a1, /name="connection_name"/);
+  // Unnamed resources fall back to their host name.
+  const unnamed = await page({ scopes: ['a1:read'] });
+  assert.match(unnamed, /<h1>two\.example\.com · /);
+  assert.doesNotMatch(unnamed, /connection_name/);
 });
